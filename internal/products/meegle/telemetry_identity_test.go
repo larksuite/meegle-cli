@@ -32,6 +32,14 @@ type telemetryCredentialProvider struct {
 
 func (*telemetryCredentialProvider) Name() string { return "telemetry-test" }
 func (p *telemetryCredentialProvider) ResolveAccount(ctx context.Context) (*credential.Account, error) {
+	if p.mode == "deferred" {
+		// Deferred resolution can consume part of the production maintenance budget.
+		select {
+		case <-time.After(telemetryMaintenanceRunLimit / 2):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	switch p.mode {
 	case "error":
 		return nil, errors.New("provider unavailable")
@@ -203,7 +211,7 @@ func TestTelemetryResolvedIdentityControlsQueueAndHTTPDelivery(t *testing.T) {
 		}
 	}
 	provider.mode = mode
-	maintenanceCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	maintenanceCtx, cancel := context.WithCancel(context.Background())
 	if mode == "timeout" {
 		cancel()
 		maintenanceCtx, cancel = context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -212,7 +220,10 @@ func TestTelemetryResolvedIdentityControlsQueueAndHTTPDelivery(t *testing.T) {
 	}
 	defer cancel()
 	client := server.Client()
-	_ = runTelemetryMaintenanceWithHTTPClient(maintenanceCtx, client)
+	maintenanceStarted := time.Now()
+	maintenanceErr := runTelemetryMaintenanceWithHTTPClient(maintenanceCtx, client)
+	maintenanceElapsed := time.Since(maintenanceStarted)
+	maintenanceContextErr := maintenanceCtx.Err()
 	if client.CheckRedirect != nil {
 		t.Fatal("maintenance mutated the supplied HTTP client")
 	}
@@ -225,7 +236,7 @@ func TestTelemetryResolvedIdentityControlsQueueAndHTTPDelivery(t *testing.T) {
 		wantReports, wantRemaining = 1, 2
 	}
 	if err != nil || reports.Load() != wantReports || len(items) != wantRemaining {
-		t.Fatalf("reports=%d remaining=%d err=%v; want %d/%d", reports.Load(), len(items), err, wantReports, wantRemaining)
+		t.Fatalf("reports=%d remaining=%d err=%v; want %d/%d; maintenance err=%v context err=%v elapsed=%v", reports.Load(), len(items), err, wantReports, wantRemaining, maintenanceErr, maintenanceContextErr, maintenanceElapsed)
 	}
 }
 
