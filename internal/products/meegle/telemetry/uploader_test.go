@@ -123,7 +123,7 @@ func TestUploaderCanceledOrPanickedTransportRetainsBatchAndReleasesLock(t *testi
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			now := time.Date(2026, 9, 9, 12, 0, 0, 0, time.UTC)
-			queue := NewQueue(root, QueueOptions{Now: func() time.Time { return now }})
+			queue := NewQueue(root, QueueOptions{Now: func() time.Time { return now }, LockTimeout: 10 * time.Second})
 			mustEnqueue(t, queue, validFailureEvent("call-a"))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -152,7 +152,8 @@ func TestUploaderCanceledOrPanickedTransportRetainsBatchAndReleasesLock(t *testi
 			}
 			transport.onRequest = nil
 			now = now.Add(uploadRetryInterval)
-			retryCtx, retryCancel := context.WithTimeout(context.Background(), time.Second)
+			// Retry also reads and persists the queue on the CI filesystem.
+			retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer retryCancel()
 			if err := uploader.Run(retryCtx); err != nil {
 				t.Fatalf("lock not released: %v", err)

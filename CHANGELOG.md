@@ -8,6 +8,23 @@ versioned section on each npm release.
 
 ## [Unreleased]
 
+## [v1.0.29] - 2026-12-21
+
+### Added
+
+- Optional profile `routing_headers` for MCP discovery, tool calls, and attachment transfers to the profile's HTTPS origin. The CLI rejects mismatched MCP targets and credential headers, omits routing headers on cross-origin redirects, and caches command directories per route.
+
+- Optional CLI API runtimes, context decorators and execution lifecycle hooks for source-level product assembly. Ordinary MCP commands continue to use the explicitly injected business and file clients.
+- Explicit App factory entry for products built within the Go module, sharing process signal handling, error output and exit semantics without changing the official default factory.
+- Optional structured MCP tool-error mapping before composite commands consume failures; returning nil preserves the original error.
+
+### Fixed
+
+- Interactive `auth login` automatically uses the existing Device Code flow on headless Linux and Linux/macOS SSH sessions. If the site explicitly reports Device Code as unsupported, automatic selection falls back to browser login with a callback-forwarding hint. Other failures, local desktop login, explicit `--device-code`, phased login, and the non-interactive browser guard retain their behavior.
+- Explicit `AUTH_REJECTED` failures stop batch execution before partial results are reported; ordinary item failures remain in the batch error list.
+- Explicit product MCP hook failures return structured errors and run the execution shutdown hook. Result-processing failures retain the original backend receipt and LogID with `retryable=false`, without repeating the business request.
+- Explicit product request senders retain error-valued panic causes for safe error matching and cancellation/timeout recognition without exposing panic details. MCP tool-call timeouts remain non-retryable.
+
 ## [v1.0.28] - 2026-11-09
 
 ### Added

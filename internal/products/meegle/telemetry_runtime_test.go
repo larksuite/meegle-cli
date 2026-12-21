@@ -121,8 +121,16 @@ func TestTelemetryCleanupFailureDoesNotBlockHealthyRouteDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MEEGLE_USER_ACCESS_TOKEN", "local-test-token")
+	if err := SaveProfileConfig("default", MeegleConfig{
+		Host: "configured.example", RoutingHeaders: map[string]string{"X-Example-Route": "preview"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var reports, policies atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Example-Route") != "" {
+			t.Error("diagnostics inherited MCP routing")
+		}
 		switch r.URL.Path {
 		case telemetryevent.PolicyPath:
 			policies.Add(1)
@@ -137,7 +145,7 @@ func TestTelemetryCleanupFailureDoesNotBlockHealthyRouteDelivery(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("MEEGLE_HOST", strings.TrimPrefix(server.URL, "https://"))
-	identity, err := resolveCLIIdentity(context.Background(), MeegleConfig{}, "default", false)
+	identity, err := resolveCLIIdentity(context.Background(), MeegleConfig{}, "default", cliIdentityOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +339,7 @@ func TestTelemetryRecordQueuesBeforeMaintenanceLockAndRespectsUploadCooldown(t *
 			defer server.Close()
 			t.Setenv("MEEGLE_HOST", strings.TrimPrefix(server.URL, "https://"))
 			t.Setenv("MEEGLE_USER_ACCESS_TOKEN", "local-test-token")
-			identity, err := resolveCLIIdentity(context.Background(), MeegleConfig{}, "default", false)
+			identity, err := resolveCLIIdentity(context.Background(), MeegleConfig{}, "default", cliIdentityOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}

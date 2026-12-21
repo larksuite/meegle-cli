@@ -90,7 +90,7 @@ func TestExtensionDoctor_ReportsEffectiveAndSkippedComponentsWithoutSecrets(t *t
 		Token: "super-secret-token", Source: SourceExtension,
 		CredentialProvider: "corp-sso", CredentialTokenSource: "oidc",
 	}
-	command := newExtensionCommand(diagnostics, identity, []ToolMappingIssue{{
+	command := NewExtensionCommand(diagnostics, identity, []ToolMappingIssue{{
 		Code: "reserved_path", ToolName: "remote_auth_status", Path: "auth/status",
 	}})
 	output := &bytes.Buffer{}
@@ -253,7 +253,7 @@ func TestExtensionDoctor_ReportsCredentialPriorityFrozenAtRegistration(t *testin
 		return
 	}
 	credential.Register(&changingPriorityProvider{})
-	command := newExtensionCommand(platformruntime.Diagnostics{}, ResolvedIdentity{}, nil)
+	command := NewExtensionCommand(platformruntime.Diagnostics{}, ResolvedIdentity{}, nil)
 	output := &bytes.Buffer{}
 	command.SetOut(output)
 	command.SetErr(output)

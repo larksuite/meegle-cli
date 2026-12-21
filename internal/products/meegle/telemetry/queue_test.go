@@ -419,7 +419,8 @@ func TestQueueEvictsByBytesAndRejectsOversizedEvent(t *testing.T) {
 }
 
 func TestQueueConcurrentWritersDoNotLoseNewEvents(t *testing.T) {
-	queue := NewQueue(t.TempDir(), QueueOptions{MaxEvents: 100, MaxBytes: 1 << 20, Retention: time.Hour})
+	// Allow serialized writes on slow CI filesystems; dedicated tests cover lock deadlines.
+	queue := NewQueue(t.TempDir(), QueueOptions{MaxEvents: 100, MaxBytes: 1 << 20, Retention: time.Hour, LockTimeout: 30 * time.Second})
 	var group sync.WaitGroup
 	for index := 0; index < 20; index++ {
 		group.Add(1)

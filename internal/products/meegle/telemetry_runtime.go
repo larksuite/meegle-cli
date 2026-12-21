@@ -314,7 +314,7 @@ func runTelemetryMaintenanceWithHTTPClient(ctx context.Context, httpClient *http
 	if err != nil {
 		return cleanupErr
 	}
-	identity, err := resolveCLIIdentity(runCtx, cfg, profile, false)
+	identity, err := resolveCLIIdentity(runCtx, cfg, profile, cliIdentityOptions{})
 	if err != nil || identity.Host == "" || identity.Token == "" {
 		route := resolveTelemetryRoute(profile)
 		queue := telemetryevent.NewQueue(route.Root, telemetryevent.QueueOptions{})

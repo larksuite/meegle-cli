@@ -6,6 +6,8 @@ package mcpclient
 import (
 	"net/http"
 	"runtime/debug"
+
+	meerrors "github.com/larksuite/meegle-cli/internal/products/meegle/errors"
 )
 
 type Option func(*Client)
@@ -20,6 +22,12 @@ func WithHeaders(h http.Header) Option {
 
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) { c.httpClient = hc }
+}
+
+// WithToolErrorMapper optionally replaces a failed tools/call with a structured
+// product error before composite commands consume it. Nil preserves the error.
+func WithToolErrorMapper(mapper func(error) *meerrors.MeegleError) Option {
+	return func(c *Client) { c.errorMapper = mapper }
 }
 
 // WithRefreshFunc sets a function called on 401 to refresh the token.
@@ -118,4 +126,10 @@ func BuildUserAgent(caller string) string {
 		return base
 	}
 	return base + " " + caller
+}
+
+// WithRequestSender replaces business request delivery while retaining RPC parsing.
+// File transfers continue to use their own HTTP client.
+func WithRequestSender(sender func(*http.Request) (*http.Response, error)) Option {
+	return func(c *Client) { c.sendRequest = sender }
 }

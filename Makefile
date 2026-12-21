@@ -47,11 +47,11 @@ lint:
 	}
 	$(GOLANGCI_LINT) run ./...
 
-## Verify every source file has the MIT license header (used by CI as a gate).
+## Verify repository-owned source files have the MIT license header (CI gate).
 lint-license:
 	go run github.com/google/addlicense@latest -f .license-header.txt -check \
 		-ignore 'ref_skills/**' -ignore 'npm/**' -ignore 'vendor/**' \
-		-ignore 'node_modules/**' -ignore '.idea/**' \
+		-ignore '**/node_modules/**' -ignore '.idea/**' \
 		-ignore '.claude/**' \
 		-ignore '**/*.json' -ignore '**/*.md' -ignore '**/*.yaml' -ignore '**/*.yml' \
 		-ignore 'Makefile' -ignore 'Makefile.meego' -ignore 'go.mod' -ignore 'go.sum' \

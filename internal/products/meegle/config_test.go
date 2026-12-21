@@ -63,6 +63,54 @@ func TestSaveAndLoadProfileConfig(t *testing.T) {
 	}
 }
 
+func TestRoutingConfig(t *testing.T) {
+	setupTestDir(t)
+	t.Setenv("TEST_ROUTE", "preview-a")
+	if err := SetProfileValue("test", "routing_headers", `{"X-Route":"${TEST_ROUTE}","X-Preview":"1"}`); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadProfileConfig("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded, err := cfg.ExpandEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expanded.RoutingHeaders["X-Route"] != "preview-a" || expanded.RoutingHeaders["X-Preview"] != "1" {
+		t.Fatalf("expanded routing headers = %v", expanded.RoutingHeaders)
+	}
+	if err := SaveProfileConfig("test", cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadProfileConfig("test")
+	if err != nil || cfg.RoutingHeaders["X-Route"] != "${TEST_ROUTE}" {
+		t.Fatalf("saved routing config = %v, err = %v", cfg.RoutingHeaders, err)
+	}
+	t.Setenv("TEST_ROUTE", "")
+	if _, err := cfg.ExpandEnv(); err == nil || !strings.Contains(err.Error(), "routing_headers.X-Route") {
+		t.Fatalf("missing route variable error = %v", err)
+	}
+	if _, err := ResolveIdentity(cfg, "test"); err != nil {
+		t.Fatalf("CLI routing affected shared identity resolution: %v", err)
+	}
+	cfg.RoutingHeaders = nil
+	if err := SaveProfileConfig("test", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if value, err := GetProfileValue("test", "routing_headers"); err != nil || value != nil {
+		t.Fatalf("cleared routing_headers = %v, err = %v", value, err)
+	}
+	for _, malformed := range []string{`["X-Route"]`, `{"X-Route":1}`} {
+		if err := SetProfileValue("test", "routing_headers", malformed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadProfileConfig("test"); err == nil || !strings.Contains(err.Error(), "routing_headers") {
+			t.Fatalf("malformed routing config %s: %v", malformed, err)
+		}
+	}
+}
+
 func TestCurrentProfile(t *testing.T) {
 	setupTestDir(t)
 	name, _ := GetCurrentProfileName()

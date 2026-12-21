@@ -17,11 +17,17 @@ import (
 // differences live behind CommandRuntime; mutually exclusive executors are not
 // modeled as serial pipeline steps.
 func newPipelineFactory(setup *DynamicRegistrySetup, identity *ResolvedIdentity, httpClient *http.Client) cliapp.PipelineFactory {
+	mcpHTTPClient := httpClient
+	if identity != nil {
+		mcpHTTPClient = identity.routing.WrapClient(httpClient)
+	}
 	return func(cfg cliapp.Config) (*pipeline.Pipeline, error) {
-		session := &SessionStep{Identity: identity, HTTPClient: httpClient}
 		resolver := NewCommandRuntimeResolver(
-			&MCPRuntime{Session: session, CommandsFunc: setup.MappedCommands},
-			&CLIAPIRuntime{Session: session},
+			&MCPRuntime{
+				Session:      &SessionStep{Identity: identity, HTTPClient: mcpHTTPClient},
+				CommandsFunc: setup.MappedCommands,
+			},
+			&CLIAPIRuntime{Session: &SessionStep{Identity: identity, HTTPClient: httpClient}},
 		)
 		return commandPipeline(resolver), nil
 	}
@@ -34,7 +40,7 @@ func productPipelineFactory(cfg ProductConfig, globalFlags []registry.FlagDef) c
 			CommandsFunc: func() []types.MappedCommand { return commands },
 			dependencies: &cfg,
 		}
-		resolver := NewCommandRuntimeResolver(runtime, nil)
+		resolver := NewCommandRuntimeResolver(runtime, cfg.CLIAPIRuntime)
 		resolver.runtimes[ExecutorKindHandler] = &handlerRuntime{executor: executor.NewDirectExecutor(cfg.Handlers), globalFlags: globalFlags}
 		return commandPipeline(resolver), nil
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,7 +38,10 @@ func (snapshotLateProvider) ResolveToken(context.Context, credential.TokenSpec) 
 	return &credential.Token{Value: "late-token"}, nil
 }
 
-type contractCredentialProvider struct{ mode string }
+type contractCredentialProvider struct {
+	mode       string
+	tokenCalls *atomic.Int32
+}
 
 var (
 	errContractAccountUnavailable = errors.New("account unavailable")
@@ -49,8 +53,10 @@ var (
 func (contractCredentialProvider) Name() string { return "contract-provider" }
 func (p contractCredentialProvider) ResolveAccount(ctx context.Context) (*credential.Account, error) {
 	switch p.mode {
-	case "invalid-config-takeover":
+	case "invalid-config-takeover", "missing-routing-template":
 		return &credential.Account{Host: "enterprise.example.com"}, nil
+	case "invalid-routing-profile":
+		return &credential.Account{Host: "enterprise.example.com", ProfileName: "routing"}, nil
 	case "account-error":
 		return nil, errContractAccountUnavailable
 	case "account-panic":
@@ -64,9 +70,10 @@ func (p contractCredentialProvider) ResolveAccount(ctx context.Context) (*creden
 	}
 }
 func (p contractCredentialProvider) ResolveToken(context.Context, credential.TokenSpec) (*credential.Token, error) {
+	p.tokenCalls.Add(1)
 	switch p.mode {
-	case "invalid-config-takeover":
-		return &credential.Token{Value: "enterprise-token", Source: "enterprise"}, nil
+	case "invalid-config-takeover", "missing-routing-template", "invalid-routing-profile":
+		return &credential.Token{Value: "enterprise-token", Source: "enterprise", Header: "X-Example-Credential"}, nil
 	case "invalid-config-token-only":
 		return &credential.Token{Value: "enterprise-token", Source: "enterprise"}, nil
 	case "token-error":
@@ -346,7 +353,8 @@ func TestResolveCLIIdentity_FreezesOneProviderSnapshotForAccountAndToken(t *test
 func TestResolveCLIIdentity_ProviderFailureContracts(t *testing.T) {
 	if mode := os.Getenv("CREDENTIAL_CONTRACT_HELPER"); mode != "" {
 		setupTestDir(t)
-		credential.Register(contractCredentialProvider{mode: mode})
+		var tokenCalls atomic.Int32
+		credential.Register(contractCredentialProvider{mode: mode, tokenCalls: &tokenCalls})
 		ctx := context.Background()
 		if mode == "context-canceled" {
 			var cancel context.CancelFunc
@@ -361,6 +369,15 @@ func TestResolveCLIIdentity_ProviderFailureContracts(t *testing.T) {
 		if mode == "invalid-config-takeover" || mode == "invalid-config-token-only" || mode == "invalid-config-no-token" {
 			cfg.AccessToken = "${CREDENTIAL_CONTRACT_MISSING_ENV}"
 		}
+		if mode == "missing-routing-template" {
+			t.Setenv("CREDENTIAL_CONTRACT_MISSING_ENV", "")
+			cfg.RoutingHeaders = map[string]string{"X-Route": "${CREDENTIAL_CONTRACT_MISSING_ENV}"}
+		}
+		if mode == "invalid-routing-profile" {
+			if err := SetProfileValue("routing", "routing_headers", `{"X-Route":1}`); err != nil {
+				t.Fatal(err)
+			}
+		}
 		identity, err := ResolveCLIIdentity(ctx, cfg, "default")
 		if mode == "skip" {
 			if err != nil || identity.Source != SourceConfig || identity.Token != "builtin-token" {
@@ -371,6 +388,26 @@ func TestResolveCLIIdentity_ProviderFailureContracts(t *testing.T) {
 		if mode == "invalid-config-takeover" {
 			if err != nil || identity.Host != "enterprise.example.com" || identity.Token != "enterprise-token" || identity.Source != SourceExtension {
 				t.Fatalf("enterprise takeover identity=%+v err=%v", identity, err)
+			}
+			cfg.RoutingHeaders = map[string]string{"X-Route": "preview"}
+			if _, err := ResolveCLIIdentity(ctx, cfg, "default"); !isRoutingTargetMismatch(err) {
+				t.Fatalf("routing accepted a different extension host: %v", err)
+			}
+			if tokenCalls.Load() != 1 {
+				t.Fatal("mismatched routing reached the token provider")
+			}
+			cfg.Host = "enterprise.example.com"
+			identity, err = ResolveCLIIdentity(ctx, cfg, "default")
+			if err != nil || identity.Source != SourceExtension {
+				t.Fatalf("routing blocked credential takeover: %v", err)
+			}
+			if !identity.routing.Allows("https://enterprise.example.com") {
+				t.Fatal("matching extension host did not retain the profile route")
+			}
+			cfg.RoutingHeaders["x-example-credential"] = "forbidden"
+			if _, err := ResolveCLIIdentity(ctx, cfg, "default"); err == nil ||
+				!strings.Contains(err.Error(), "is a credential header") {
+				t.Fatalf("routing accepted the extension credential header: %v", err)
 			}
 			return
 		}
@@ -399,6 +436,10 @@ func TestResolveCLIIdentity_ProviderFailureContracts(t *testing.T) {
 			t.Fatalf("context error = %v, want context.Canceled", err)
 		}
 		switch mode {
+		case "missing-routing-template", "invalid-routing-profile":
+			if !isCLIConfigResolutionError(err) || !strings.Contains(err.Error(), "routing_headers.X-Route") {
+				t.Fatalf("invalid routing error = %v", err)
+			}
 		case "account-error":
 			if !errors.Is(err, errContractAccountUnavailable) ||
 				!strings.Contains(err.Error(), `credential provider "contract-provider"`) ||
@@ -434,7 +475,7 @@ func TestResolveCLIIdentity_ProviderFailureContracts(t *testing.T) {
 		return
 	}
 
-	for _, mode := range []string{"skip", "invalid-config-takeover", "invalid-config-token-only", "invalid-config-no-token", "account-error", "account-panic", "account-block", "token-error", "token-panic", "token-block", "token-source-invalid", "token-header-invalid", "context-canceled"} {
+	for _, mode := range []string{"skip", "invalid-config-takeover", "invalid-config-token-only", "invalid-config-no-token", "missing-routing-template", "invalid-routing-profile", "account-error", "account-panic", "account-block", "token-error", "token-panic", "token-block", "token-source-invalid", "token-header-invalid", "context-canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()

@@ -80,6 +80,30 @@ func TestCachePerProfile(t *testing.T) {
 	}
 }
 
+func TestRoutedToolCacheClear(t *testing.T) {
+	dir := t.TempDir()
+	legacy := NewToolCache(dir, "test", DefaultTTL)
+	routeA := newRoutedToolCache(dir, "test", "route-a", DefaultTTL)
+	routeB := newRoutedToolCache(dir, "test", "route-b", DefaultTTL)
+	other := newRoutedToolCache(dir, "test-other", "route-a", DefaultTTL)
+	for _, cache := range []*ToolCache{legacy, routeA, routeB, other} {
+		if err := cache.Set([]types.ToolDefinition{{Name: "test"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := legacy.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	for _, cache := range []*ToolCache{legacy, routeA, routeB} {
+		if got, err := cache.Get(); err != nil || got != nil {
+			t.Fatalf("profile cache survived clear: got %v, err %v", got, err)
+		}
+	}
+	if got, err := other.Get(); err != nil || got == nil {
+		t.Fatalf("another profile lost its cache: got %v, err %v", got, err)
+	}
+}
+
 func TestCacheClearRemovesFile(t *testing.T) {
 	dir := t.TempDir()
 	cache := NewToolCache(dir, "default", DefaultTTL)

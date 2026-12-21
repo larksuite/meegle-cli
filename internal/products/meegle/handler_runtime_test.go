@@ -28,7 +28,9 @@ import (
 	"github.com/larksuite/meegle-cli/internal/products/meegle/types"
 	frameworkerrors "github.com/larksuite/meegle-cli/pkg/framework/errors"
 	"github.com/larksuite/meegle-cli/pkg/framework/executor"
+	"github.com/larksuite/meegle-cli/pkg/framework/jsonvalue"
 	"github.com/larksuite/meegle-cli/pkg/framework/registry"
+	"github.com/larksuite/meegle-cli/pkg/framework/router"
 	"github.com/larksuite/meegle-cli/pkg/runtime/cliapp"
 )
 
@@ -630,3 +632,216 @@ func TestProductHandlerSerializesResultOnce(t *testing.T) {
 		t.Fatalf("err=%v calls=%d out=%s", err, calls.Load(), &out)
 	}
 }
+
+// Completed mutation receipts remain observable if cancellation arrives during
+// or after handler completion; ordinary handlers retain their existing policy.
+func TestProductHandlerPreservesMutationReceiptOnCancellation(t *testing.T) {
+	for _, duringMarshal := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cfg := handlerConfig(handlerNode(), func(context.Context, *executor.Request) (*executor.RawResult, error) {
+			var data any = map[string]any{"operation_id": json.Number("9007199254740997"), "artifact_delivery": map[string]any{"status": "failed"}}
+			if duringMarshal {
+				data = cancelJSON{cancel}
+			} else {
+				cancel()
+			}
+			return &executor.RawResult{Data: data, PreserveOnCancel: true}, nil
+		})
+		var out, stderr bytes.Buffer
+		err := handlerApp(t, cfg).ExecuteWithIO(ctx, []string{"echo", "--item-name", "ok", "--format", "json"}, &out, &stderr)
+		cancel()
+		if err != nil || out.Len() == 0 || strings.Contains(out.String(), "PreserveOnCancel") {
+			t.Fatalf("err=%v out=%s stderr=%s", err, &out, &stderr)
+		}
+		if !duringMarshal && !strings.Contains(out.String(), "9007199254740997") {
+			t.Fatalf("receipt lost: %s", &out)
+		}
+	}
+}
+
+func TestMCPHookFailuresThroughProductPipeline(t *testing.T) {
+	const receiptJSON = `{"operation_id":9007199254740997,"nested":{"status":"committed"},"items":[{"id":9007199254740999}]}`
+	for _, tc := range []struct {
+		name, code, format string
+		calls              int32
+	}{
+		{name: "nil hooks", calls: 1},
+		{name: "normal", calls: 1},
+		{name: "dry run"},
+		{name: "request panic", code: "CLIENT_MCP_REQUEST_HOOK_FAILED"},
+		{name: "request panic nil", code: "CLIENT_MCP_REQUEST_HOOK_FAILED"},
+		{name: "request panic error", code: "CLIENT_MCP_REQUEST_HOOK_FAILED"},
+		{name: "request error", code: "SAMPLE_REJECTED"},
+		{name: "request typed nil", code: "CLIENT_MCP_REQUEST_HOOK_FAILED"},
+		{name: "request canceled", code: "UNKNOWN"},
+		{name: "request timeout", code: "UNKNOWN"},
+		{name: "result panic", code: "CLIENT_MCP_RESULT_HOOK_FAILED", calls: 1},
+		{name: "result panic nil", code: "CLIENT_MCP_RESULT_HOOK_FAILED", calls: 1},
+		{name: "result panic error", code: "CLIENT_MCP_RESULT_HOOK_FAILED", calls: 1},
+		{name: "result marshal error", code: "CLIENT_MCP_RESULT_HOOK_FAILED", calls: 1},
+		{name: "result invalid", code: "CLIENT_MCP_RESULT_HOOK_FAILED", calls: 1},
+		{name: "result marshal panic", code: "CLIENT_MCP_RESULT_HOOK_FAILED", calls: 1},
+		{name: "result panic", code: "CLIENT_MCP_RESULT_HOOK_FAILED", format: "ndjson", calls: 1},
+		{name: "result canceled", calls: 1},
+	} {
+		t.Run(tc.name+"/"+tc.format, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var request struct {
+					ID     json.RawMessage `json:"id"`
+					Params struct {
+						Arguments map[string]any `json:"arguments"`
+					} `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Params.Arguments["project_key"] != "p" {
+					t.Errorf("invalid request: %#v, %v", request, err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": receiptJSON}, map[string]any{"type": "text", "text": "log_id: hook-log"}},
+				}})
+			}))
+			defer server.Close()
+			setup, err := meegle.NewCommandRegistry([]meegle.CommandDefinition{{Command: types.MappedCommand{
+				Resource: "sample", Method: "write", ToolName: "sample__write",
+				Parameters: []types.ToolParameter{{Name: "project_key", Type: "string", Required: true}},
+			}}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var requests, results, shutdowns int
+			var shutdownErr error
+			hookCause := errors.New("private panic detail")
+			cfg := meegle.ProductConfig{
+				Name: "sample-cli", Version: "test", Registry: setup,
+				BusinessClient: mcpclient.New(server.URL, mcpclient.WithHTTPClient(server.Client())), FileClient: server.Client(),
+				AfterExecute: func(_ context.Context, err error) error {
+					shutdowns++
+					shutdownErr = err
+					return nil
+				},
+			}
+			if tc.name != "nil hooks" {
+				cfg.MCPRequest = func(ctx context.Context, _ *router.ParsedCommand, _ map[string]any) error {
+					requests++
+					if tc.name == "request panic" {
+						panic("private panic detail")
+					}
+					if tc.name == "request panic nil" {
+						panic(nil)
+					}
+					if tc.name == "request panic error" {
+						panic(hookCause)
+					}
+					if tc.name == "request error" {
+						return meerrors.NewClientError("SAMPLE_REJECTED", "request rejected")
+					}
+					if tc.name == "request typed nil" {
+						var err *meerrors.MeegleError
+						return err
+					}
+					if tc.name == "request canceled" {
+						cancel()
+					}
+					if tc.name == "request timeout" {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return nil
+				}
+				cfg.MCPResult = func(_ context.Context, _ *router.ParsedCommand, _ map[string]any, result *executor.RawResult) {
+					results++
+					body := result.Data.(map[string]any)
+					if strings.HasPrefix(tc.name, "result ") && tc.name != "result canceled" {
+						body["operation_id"] = 0
+						body["nested"].(map[string]any)["status"] = "corrupted"
+						body["items"].([]any)[0].(map[string]any)["id"] = 0
+						result.Metadata["logid"] = "corrupted"
+					}
+					switch tc.name {
+					case "result panic":
+						panic("private panic detail")
+					case "result panic nil":
+						panic(nil)
+					case "result panic error":
+						panic(hookCause)
+					case "result marshal error":
+						body["invalid"] = hookErrorJSON{hookCause}
+					case "result invalid":
+						body["invalid"] = make(chan int)
+					case "result marshal panic":
+						body["invalid"] = panicJSON{}
+					case "result canceled":
+						cancel()
+					default:
+						body["processed"] = true
+					}
+				}
+			}
+			app, err := meegle.NewProductApp(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "request timeout" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 20*time.Millisecond)
+				defer stop()
+			}
+			format := tc.format
+			if format == "" {
+				format = "json"
+			}
+			args := []string{"sample", "write", "--project-key", "p", "--format", format}
+			if tc.name == "dry run" {
+				args = append(args, "--dry-run")
+			}
+			var stdout, stderr bytes.Buffer
+			err = app.ExecuteWithIO(ctx, args, &stdout, &stderr)
+			if calls.Load() != tc.calls || shutdowns != 1 || (err != nil) != (tc.code != "") || (shutdownErr != nil) != (err != nil) {
+				t.Fatalf("calls=%d shutdowns=%d err=%v shutdownErr=%v stdout=%s stderr=%s", calls.Load(), shutdowns, err, shutdownErr, &stdout, &stderr)
+			}
+			if tc.name == "nil hooks" && (requests != 0 || results != 0) || tc.name == "dry run" && (requests != 1 || results != 0) {
+				t.Fatalf("unexpected hook calls: requests=%d results=%d", requests, results)
+			}
+			if tc.code == "" {
+				if !json.Valid(stdout.Bytes()) || stderr.Len() != 0 || tc.name != "dry run" && !strings.Contains(stdout.String(), "9007199254740997") || tc.name == "normal" && !strings.Contains(stdout.String(), `"processed": true`) {
+					t.Fatalf("invalid success output: %s / %s", &stdout, &stderr)
+				}
+				return
+			}
+			var envelope struct {
+				Meta  map[string]json.RawMessage
+				Error struct {
+					Code      string
+					Retryable bool
+				}
+			}
+			if stdout.Len() != 0 || json.Unmarshal(stderr.Bytes(), &envelope) != nil || envelope.Error.Code != tc.code || envelope.Error.Retryable || strings.Contains(stderr.String(), "private panic detail") {
+				t.Fatalf("invalid error output: %s / %s", &stdout, &stderr)
+			}
+			if tc.code == "CLIENT_MCP_RESULT_HOOK_FAILED" {
+				var original, retained any
+				if err := jsonvalue.Unmarshal([]byte(receiptJSON), &original); err != nil {
+					t.Fatal(err)
+				}
+				if err := jsonvalue.Unmarshal(envelope.Meta["receipt"], &retained); err != nil || !reflect.DeepEqual(original, retained) || string(envelope.Meta["logid"]) != `"hook-log"` {
+					t.Fatalf("receipt or LogID lost: %s, %v", &stderr, err)
+				}
+			}
+			if tc.name == "request canceled" && !errors.Is(err, context.Canceled) || tc.name == "request timeout" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("context error lost: %v", err)
+			}
+			if strings.HasSuffix(tc.name, "panic error") || tc.name == "result marshal error" {
+				if !errors.Is(err, hookCause) {
+					t.Fatalf("hook error cause lost: %v", err)
+				}
+			}
+		})
+	}
+}
+
+type hookErrorJSON struct{ cause error }
+
+func (value hookErrorJSON) MarshalJSON() ([]byte, error) { return nil, value.cause }

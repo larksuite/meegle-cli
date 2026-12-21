@@ -163,7 +163,7 @@ meegle workitem update --work-item-id 工作项ID --project-key 空间key --fiel
 
 `auto` / `disabled` 不得携带 group_id。
 
-> **多人复合字段**：目标 userkey 不在读回 map 中时停止自动更新，向用户说明需先通过页面配置人员范围；接口空成功后必须回读确认。
+> **多人复合字段**：目标 userkey 不在读回 map 中时停止自动更新，向用户说明需先通过页面配置人员范围。
 
 ---
 

@@ -303,6 +303,8 @@ CASES = [
     ("config-list", ["config", "list"], {}),
     ("inspect", ["inspect"], {"cache": "fresh"}),
     ("dynamic-help", ["workitem", "--help"], {}),
+    ("unknown-subcommand", ["workitem", "missing"], {}),
+    ("unknown-subcommand-with-params", ["workitem", "missing", "--params", '{"key":"value"}'], {}),
     (
         "ordinary",
         ["workitem", "get", "--work-item-id", "9007199254740993", "--format", "json"],

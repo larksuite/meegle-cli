@@ -143,17 +143,17 @@ func NewServerError(code, message string) *MeegleError {
 }
 
 // IsUnauthorized reports whether err represents a terminal authentication
-// rejection from the Meegle server. mcpclient may surface this either as the
-// original 401 response or as AUTH_EXPIRED after a store-token refresh fails.
+// rejection from the Meegle server: an original 401, AUTH_EXPIRED after a
+// store-token refresh fails, or an explicit AUTH_REJECTED from a product policy.
 func IsUnauthorized(err error) bool {
 	var me *MeegleError
-	if !frameworkerrors.SafeAs(err, &me) {
+	if !frameworkerrors.SafeAs(err, &me) || me == nil {
 		return false
 	}
 	if me.HTTPStatus == 401 {
 		return true
 	}
-	return me.Code == "AUTH_EXPIRED"
+	return me.Code == "AUTH_EXPIRED" || me.Code == "AUTH_REJECTED"
 }
 
 // FormatText renders an error for human-readable output. When the error is

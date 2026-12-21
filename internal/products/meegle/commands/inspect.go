@@ -25,11 +25,21 @@ func NewInspectCmdWithProvider(provider InspectCommandProvider) *cobra.Command {
 	if provider == nil {
 		provider = func(context.Context) []types.MappedCommand { return nil }
 	}
+	return NewInspectCmdWithResolver(func(ctx context.Context) ([]types.MappedCommand, error) {
+		return provider(ctx), nil
+	})
+}
+
+// NewInspectCmdWithResolver reports configuration errors during command lookup.
+func NewInspectCmdWithResolver(resolve func(context.Context) ([]types.MappedCommand, error)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "inspect [command]",
 		Short: "Show parameter details for a command (e.g. inspect workitem.create)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			mappedCommands := provider(cmd.Context())
+			mappedCommands, err := resolve(cmd.Context())
+			if err != nil {
+				return err
+			}
 			if len(args) == 0 {
 				return inspectListAll(mappedCommands)
 			}

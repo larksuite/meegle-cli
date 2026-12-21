@@ -162,6 +162,11 @@ func newMeegleLocalCommandTree() *registry.CommandTree {
 // localMappedCommands derives inspect metadata from the same registry tree
 // used by routing so local command help and inspect output cannot drift.
 func localMappedCommands() []types.MappedCommand {
+	return LocalMappedCommands()
+}
+
+// LocalMappedCommands returns inspect metadata for the shared local registry.
+func LocalMappedCommands() []types.MappedCommand {
 	tree := newMeegleLocalCommandTree()
 	commands := make([]types.MappedCommand, 0)
 	for _, node := range tree.Nodes {

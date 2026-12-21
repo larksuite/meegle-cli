@@ -15,6 +15,11 @@ import (
 	internaltransport "github.com/larksuite/meegle-cli/internal/extension/transport"
 )
 
+// NewExtensionCommand exposes the existing read-only diagnostics for explicit products.
+func NewExtensionCommand(diagnostics platformruntime.Diagnostics, identity ResolvedIdentity, issues []ToolMappingIssue, transportDiagnostics ...internaltransport.Diagnostics) *cobra.Command {
+	return newExtensionCommand(diagnostics, identity, issues, transportDiagnostics...)
+}
+
 func newExtensionCommand(diagnostics platformruntime.Diagnostics, identity ResolvedIdentity, issues []ToolMappingIssue, transportDiagnostics ...internaltransport.Diagnostics) *cobra.Command {
 	root := &cobra.Command{Use: "extension", Short: "Inspect compiled CLI extensions"}
 	root.AddCommand(

@@ -33,12 +33,23 @@ func Execute() int {
 // RequiredCLIVersion, so the compatibility check uses the enterprise binary's
 // own release version instead of the official entry point's link-time value.
 func ExecuteWithVersion(cliVersion string) int {
+	return executeProcess(cliVersion, newCLIAppContext)
+}
+
+// ExecuteWithAppFactory runs a CLI using the host-provided App factory.
+func ExecuteWithAppFactory(cliVersion string, factory func(context.Context, string, []string) (*cliapp.App, error)) int {
+	return executeProcess(cliVersion, func(ctx context.Context, version string) (*cliapp.App, error) {
+		return factory(ctx, version, os.Args[1:])
+	})
+}
+
+func executeProcess(cliVersion string, factory cliAppFactory) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-ctx.Done()
 		stop()
 	}()
-	exitCode := executeWithFactory(ctx, os.Args[1:], cliVersion, newCLIAppContext)
+	exitCode := executeWithFactory(ctx, os.Args[1:], cliVersion, factory)
 	stop()
 	return exitCode
 }
@@ -84,7 +95,7 @@ func newCLIAppContext(ctx context.Context, cliVersion string) (*cliapp.App, erro
 	return productmeegle.NewCLIAppContext(ctx, cliVersion, &productmeegle.StaticCommands{
 		Auth:       commands.NewAuthCmd(),
 		Config:     commands.NewConfigCmd(),
-		Inspect:    commands.NewInspectCmdWithProvider(productmeegle.ResolveMappedCommands),
+		Inspect:    commands.NewInspectCmdWithResolver(productmeegle.ResolveMappedCommands),
 		Completion: commands.NewCompletionCmd(),
 		URL:        commands.NewURLCmd(),
 		Telemetry:  commands.NewTelemetryCmd(),

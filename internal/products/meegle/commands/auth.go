@@ -5,10 +5,12 @@ package commands
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +51,7 @@ type tokenVerifier func(ctx context.Context, ident meegle.ResolvedIdentity) stri
 // the actual probe. Split so tests drive verifyMCPClient against an
 // httptest server, bypassing GetServerURL's hardcoded https URL.
 func verifyTokenViaListTools(ctx context.Context, ident meegle.ResolvedIdentity) string {
-	client := meegle.NewMCPClientFromIdentity(ident, mcpclient.WithHTTPClient(auth.HTTPClient(ctx)))
+	client := meegle.NewCLIMCPClientFromIdentity(ident, auth.HTTPClient(ctx))
 	if client == nil {
 		// Defensive: caller should not invoke the verifier without a token,
 		// but if they do, surface a clear reason instead of a nil panic.
@@ -310,9 +312,24 @@ func runInteractiveLogin(ctx context.Context, profileName, hostFlag string, cfg 
 			WithSuggestion(meerrors.HintDeviceCodeRequired)
 	}
 
+	// Remote sessions and display-less Linux cannot reliably complete a
+	// browser authorization page and its local callback.
+	autoDevice := false
+	if !deviceCode {
+		if reason := autoDeviceCodeReason(runtime.GOOS, os.Getenv); reason != "" {
+			fmt.Printf("ℹ %s\n", reason)
+			deviceCode, autoDevice = true, true
+		}
+	}
+
 	var tokenData *auth.TokenData
 	if deviceCode {
 		tokenData, err = auth.StartDeviceCodeFlow(ctx, host, httpHeaders)
+		var loginErr *meerrors.MeegleError
+		if autoDevice && stderrors.As(err, &loginErr) && loginErr.Code == "DEVICE_FLOW_UNSUPPORTED" {
+			fmt.Println("ℹ This site does not support Device Code, falling back to browser login; remote sessions require browser access and callback forwarding")
+			tokenData, err = auth.StartAuthCodeFlow(ctx, host, httpHeaders)
+		}
 	} else {
 		tokenData, err = auth.StartAuthCodeFlow(ctx, host, httpHeaders)
 	}
@@ -330,6 +347,21 @@ func runInteractiveLogin(ctx context.Context, profileName, hostFlag string, cfg 
 	fmt.Printf("✓ [%s] Login successful!\n", profileName)
 	printCompletionHint()
 	return nil
+}
+
+// autoDeviceCodeReason returns why a local browser is unsuitable, or an empty
+// string when the default browser flow can be used.
+func autoDeviceCodeReason(goos string, getenv func(string) string) string {
+	if goos != "linux" && goos != "darwin" {
+		return ""
+	}
+	if getenv("SSH_CONNECTION") != "" || getenv("SSH_TTY") != "" {
+		return "SSH session detected, using Device Code flow: the browser authorization callback cannot reach back to this machine"
+	}
+	if goos == "linux" && getenv("DISPLAY") == "" && getenv("WAYLAND_DISPLAY") == "" {
+		return "No graphical display detected (DISPLAY and WAYLAND_DISPLAY unset), using Device Code flow: the browser authorization page cannot be opened here"
+	}
+	return ""
 }
 
 func deviceCodeInitToMap(r *auth.DeviceCodeInitResult) map[string]any {
