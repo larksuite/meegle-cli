@@ -201,7 +201,7 @@ func TestSessionProjection_CLIAPIRequestUsesResolvedSession(t *testing.T) {
 		gotPath = r.URL.Path
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
-			"data": map[string]any{"available": true, "mode": "auto"},
+			"data": map[string]any{"handoff_suggestion": map[string]any{"available": true, "mode": "auto"}},
 		})
 	}))
 	defer server.Close()
@@ -213,12 +213,12 @@ func TestSessionProjection_CLIAPIRequestUsesResolvedSession(t *testing.T) {
 	state.OutputConfig["session.http_client"] = server.Client()
 
 	client := newCLIAPIClientFromState(state)
-	availability, err := client.Availability(context.Background())
+	config, err := client.Config(context.Background())
 	if err != nil {
 		t.Fatalf("availability call: %v", err)
 	}
-	if availability == nil || !availability.Available {
-		t.Fatalf("availability = %+v, want available=true", availability)
+	if config == nil || !config.HandoffSuggestion.Available {
+		t.Fatalf("config = %+v, want available=true", config)
 	}
 	if gotPath != "/goapi/v5/meeglecli/config" {
 		t.Errorf("path = %q, want /goapi/v5/meeglecli/config", gotPath)

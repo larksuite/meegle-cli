@@ -38,9 +38,12 @@ type NormalizedRequest struct {
 }
 
 type RawResult struct {
-	Data     any
-	Metadata map[string]any
-	Err      error
+	// PreserveOnCancel retains an acquired mutation receipt during output freezing.
+	// It never bypasses cancellation before dispatch or resumes business work.
+	PreserveOnCancel bool `json:"-"`
+	Data             any
+	Metadata         map[string]any
+	Err              error
 }
 
 type Executor interface {

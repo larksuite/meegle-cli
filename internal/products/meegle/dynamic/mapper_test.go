@@ -40,6 +40,27 @@ func TestMapToolUnmappedReturnsEmpty(t *testing.T) {
 	}
 }
 
+func TestMapToolWithServerMetadataFallsBackWhenUnmapped(t *testing.T) {
+	for _, tc := range []struct {
+		name, resource, method string
+		metadata               *types.ToolMetadata
+	}{
+		{name: "get_workitem_brief", resource: "workitem", method: "get"},
+		{name: "get_workitem_brief", resource: "workitem", method: "get", metadata: &types.ToolMetadata{Resource: "item"}},
+		{name: "get_workitem_brief", resource: "item", method: "read", metadata: &types.ToolMetadata{Resource: "item", Method: "read"}},
+		{name: "get_template_detail"},
+		{name: "get_template_detail", metadata: &types.ToolMetadata{Resource: "item"}},
+	} {
+		command := MapToolWithServerMetadata(types.ToolDefinition{Name: tc.name, Metadata: tc.metadata})
+		if command.Resource != tc.resource || command.Method != tc.method {
+			t.Fatalf("mapping %s=%+v, want %s/%s", tc.name, command, tc.resource, tc.method)
+		}
+		if tc.resource == "" && command.ToolName != "" {
+			t.Fatalf("registered a tool without either mapping: %+v", command)
+		}
+	}
+}
+
 var fallbackTests = []struct {
 	toolName string
 	resource string
@@ -245,5 +266,25 @@ func TestMapToolLiteralNameRejections(t *testing.T) {
 	tool := types.ToolDefinition{Name: "workitem__export", Issue: &types.ToolDefinitionIssue{Code: "unsupported_schema_union"}}
 	if got := MapTool(tool); got.ToolName != "" {
 		t.Fatalf("name mapping bypassed schema rejection: %+v", got)
+	}
+}
+
+func TestMapToolWithServerMetadataLiteralNames(t *testing.T) {
+	for _, metadata := range []*types.ToolMetadata{nil, {Resource: "Report_Set", Method: "Read_CSV"}} {
+		tool := types.ToolDefinition{Name: "Report_Set__Read_CSV", Metadata: metadata}
+		public := MapTool(tool)
+		managed := MapToolWithServerMetadata(tool)
+		if public.ToolName != tool.Name || managed.ToolName != tool.Name || public.Resource != managed.Resource || public.Method != managed.Method {
+			t.Fatalf("mapping differs: public=%+v managed=%+v", public, managed)
+		}
+	}
+	for _, tool := range []types.ToolDefinition{
+		{Name: "report__read", Metadata: &types.ToolMetadata{Resource: "other", Method: "read"}},
+		{Name: "a__b__c", Metadata: &types.ToolMetadata{Resource: "other", Method: "read"}},
+		{Name: "report__read", Issue: &types.ToolDefinitionIssue{Code: "unsupported_schema_union"}},
+	} {
+		if got := MapToolWithServerMetadata(tool); got.ToolName != "" {
+			t.Fatalf("directory hints bypassed name/schema rejection: %+v", got)
+		}
 	}
 }

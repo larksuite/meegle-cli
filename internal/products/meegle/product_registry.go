@@ -16,7 +16,7 @@ import (
 
 // productCommandTree validates explicit execution bindings and snapshots the
 // mutable command metadata before the framework builds its per-app nodes.
-func productCommandTree(tree *registry.CommandTree, handlers map[string]executor.Handler) (*registry.CommandTree, error) {
+func productCommandTree(tree *registry.CommandTree, handlers map[string]executor.Handler, cliAPIConfigured bool) (*registry.CommandTree, error) {
 	if tree == nil {
 		return nil, explicitRegistryError("command tree is nil")
 	}
@@ -28,11 +28,11 @@ func productCommandTree(tree *registry.CommandTree, handlers map[string]executor
 	snapshot := *tree
 	snapshot.GlobalFlags = snapshotProductFlags(tree.GlobalFlags)
 	var err error
-	snapshot.Nodes, err = snapshotProductNodes(tree.Nodes, handlers)
+	snapshot.Nodes, err = snapshotProductNodes(tree.Nodes, handlers, cliAPIConfigured)
 	return &snapshot, err
 }
 
-func snapshotProductNodes(nodes []*registry.CommandNode, handlers map[string]executor.Handler) ([]*registry.CommandNode, error) {
+func snapshotProductNodes(nodes []*registry.CommandNode, handlers map[string]executor.Handler, cliAPIConfigured bool) ([]*registry.CommandNode, error) {
 	result := make([]*registry.CommandNode, 0, len(nodes))
 	for _, node := range nodes {
 		if node == nil {
@@ -43,14 +43,14 @@ func snapshotProductNodes(nodes []*registry.CommandNode, handlers map[string]exe
 			if strings.TrimSpace(node.HandlerRef) == "" || handlers[node.HandlerRef] == nil {
 				return nil, explicitRegistryError(fmt.Sprintf("command %q references an unconfigured handler %q", node.Name, node.HandlerRef))
 			}
-		} else if kind != "" && kind != ExecutorKindMCP {
+		} else if kind != "" && kind != ExecutorKindMCP && !(kind == ExecutorKindCLIAPI && cliAPIConfigured) {
 			return nil, runtimeResolutionError(kind)
 		}
 		copyNode := *node
 		copyNode.Meta.Tags = cloneProductHeaders(node.Meta.Tags)
 		copyNode.Flags = snapshotProductFlags(node.Flags)
 		var err error
-		copyNode.Children, err = snapshotProductNodes(node.Children, handlers)
+		copyNode.Children, err = snapshotProductNodes(node.Children, handlers, cliAPIConfigured)
 		if err != nil {
 			return nil, err
 		}

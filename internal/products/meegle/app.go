@@ -25,6 +25,7 @@ import (
 	"github.com/larksuite/meegle-cli/pkg/framework/executor"
 	"github.com/larksuite/meegle-cli/pkg/framework/observability"
 	"github.com/larksuite/meegle-cli/pkg/framework/registry"
+	"github.com/larksuite/meegle-cli/pkg/framework/router"
 	"github.com/larksuite/meegle-cli/pkg/runtime/cliapp"
 )
 
@@ -48,13 +49,11 @@ var credentialDeferredRootCommands = map[string]struct{}{
 	"help": {}, "inspect": {}, "telemetry": {}, "url": {}, "version": {},
 }
 
-// shouldResolveCredentialAtBootstrap reports whether command discovery needs
-// an identity before Cobra can route the invocation. Known local roots defer
-// identity resolution to their own handlers; dynamic or unknown command roots
-// keep the fail-closed startup path so MCP commands can be discovered.
-func shouldResolveCredentialAtBootstrap(args []string) bool {
+// credentialBootstrapRoot finds the root command before Cobra parses flags,
+// so bootstrap can resolve only the identity and directory the command needs.
+func credentialBootstrapRoot(args []string) string {
 	if len(args) == 0 {
-		return false
+		return ""
 	}
 	longFlags := make(map[string]registry.FlagDef, len(registry.BuiltinFlags)+len(MeegleGlobalFlags))
 	shortFlags := make(map[string]registry.FlagDef)
@@ -76,20 +75,20 @@ func shouldResolveCredentialAtBootstrap(args []string) bool {
 			// Everything after the terminator is positional input, not a command
 			// or a global meta flag. If no command was found, Cobra will reject it
 			// without needing credentials.
-			return rootCommand != ""
+			return rootCommand
 		}
 		if enabledBooleanFlag(arg, "help", "h") {
 			// Root help is local. Help for a dynamic root still needs discovery;
 			// local roots have already returned above when they were encountered.
-			return rootCommand != ""
+			return rootCommand
 		}
 		if enabledBooleanFlag(arg, "version", "") {
-			return false
+			return ""
 		}
 		if name, hasValue, ok := splitLongFlag(arg); ok {
 			flag, known := longFlags[name]
 			if !known {
-				return rootCommand != ""
+				return rootCommand
 			}
 			if !hasValue && flag.Type != registry.FlagTypeBool {
 				expectsValue = true
@@ -99,7 +98,7 @@ func shouldResolveCredentialAtBootstrap(args []string) bool {
 		if name, hasValue, ok := splitShortFlag(arg); ok {
 			flag, known := shortFlags[name]
 			if !known {
-				return rootCommand != ""
+				return rootCommand
 			}
 			if !hasValue && flag.Type != registry.FlagTypeBool {
 				expectsValue = true
@@ -109,11 +108,11 @@ func shouldResolveCredentialAtBootstrap(args []string) bool {
 		if rootCommand == "" {
 			rootCommand = arg
 			if _, deferred := credentialDeferredRootCommands[rootCommand]; deferred {
-				return false
+				return rootCommand
 			}
 		}
 	}
-	return rootCommand != ""
+	return rootCommand
 }
 
 func enabledBooleanFlag(arg, longName, shortName string) bool {
@@ -232,10 +231,9 @@ func NewCLIAppContext(ctx context.Context, version string, staticCmds *StaticCom
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// 1. Load default configuration (graceful: use empty config on failure)
+	// Select the profile before discovery builds the command tree.
 	profileName, _ := GetCurrentProfileName()
 	profileName = profileNameFromArgs(os.Args[1:], profileName)
-	cfg, _ := LoadConfig(profileName)
 
 	// 2. Build MCP client (if host + token are configured)
 	httpClient, transportDiagnostics := exttransport.NewHTTPClientWithDiagnostics(ctx, http.DefaultClient)
@@ -243,28 +241,34 @@ func NewCLIAppContext(ctx context.Context, version string, staticCmds *StaticCom
 	if err != nil {
 		return nil, extensionStartupError("CLIENT_EXTENSION_INSTALL_FAILED", "failed to install CLI platform extensions", err)
 	}
-	var client *mcpclient.Client
-	var ident ResolvedIdentity
+	var connection cliConnection
 	var identitySnapshot *ResolvedIdentity
 	var bootstrapErr error
-	if shouldResolveCredentialAtBootstrap(os.Args[1:]) {
-		client, ident, err = buildCLIClient(ctx, cfg, profileName, httpClient, version)
+	root := credentialBootstrapRoot(os.Args[1:])
+	_, identityDeferred := credentialDeferredRootCommands[root]
+	localAPI := root == "ai-handoff" || root == "preference"
+	if root != "" && !identityDeferred {
+		connection, err = buildCLIConnection(ctx, profileName, httpClient, version, !localAPI)
+		if isRoutingTargetMismatch(err) {
+			return nil, err
+		}
 		if err != nil && !isCLIConfigResolutionError(err) {
 			return nil, extensionStartupError("CLIENT_CREDENTIAL_RESOLUTION_FAILED", "failed to resolve CLI credentials", err)
 		}
 		if err == nil {
-			identitySnapshot = &ident
+			identitySnapshot = &connection.identity
 		} else {
 			bootstrapErr = err
 		}
 	}
+	client, ident := connection.mcpClient, connection.identity
 
 	// 3. Build ToolCache
-	effectiveProfile := profileName
-	if ident.ProfileName != "" {
-		effectiveProfile = ident.ProfileName
+	effectiveProfile := connection.profile(profileName)
+	var cache *ToolCache
+	if root != "inspect" && root != "auth" && !localAPI {
+		cache = connection.toolCache(effectiveProfile)
 	}
-	cache := NewToolCache(GetCacheDir(), effectiveProfile, DefaultTTL)
 
 	// 4. Create DynamicRegistrySetup (client may be nil; avoid the typed nil interface pitfall)
 	var lister discovery.ToolLister
@@ -332,36 +336,31 @@ func extensionStartupError(code, message string, cause error) error {
 }
 
 // ResolveMappedCommands resolves mapped commands under the current configuration (used by the inspect command).
-func ResolveMappedCommands(ctx context.Context) []types.MappedCommand {
-	httpClient := auth.HTTPClient(ctx)
-	ident, hasSnapshot := CLIIdentityFromContext(ctx)
+func ResolveMappedCommands(ctx context.Context) ([]types.MappedCommand, error) {
 	profileName, hasProfile := cliProfileFromContext(ctx)
-	if ident.ProfileName != "" {
-		profileName = ident.ProfileName
-		hasProfile = true
-	}
-	var client *mcpclient.Client
-	if hasSnapshot {
-		client = NewMCPClientFromIdentity(ident, mcpclient.WithHTTPClient(httpClient))
-	} else {
-		if !hasProfile {
-			profileName, _ = GetCurrentProfileName()
-		}
-		cfg, _ := LoadConfig(profileName)
-		var err error
-		client, ident, err = buildCLIClient(ctx, cfg, profileName, httpClient, "")
-		if err != nil {
-			return nil
-		}
-	}
-	if profileName == "" {
+	if !hasProfile {
 		profileName, _ = GetCurrentProfileName()
 	}
+	httpClient := auth.HTTPClient(ctx)
+	var connection cliConnection
+	if ident, hasSnapshot := CLIIdentityFromContext(ctx); hasSnapshot {
+		connection = newCLIConnection(ident, httpClient)
+	} else {
+		var err error
+		connection, err = buildCLIConnection(ctx, profileName, httpClient, "", true)
+		if err != nil {
+			if isRoutingTargetMismatch(err) {
+				return nil, err
+			}
+			return nil, nil
+		}
+	}
 
-	cache := NewToolCache(GetCacheDir(), profileName, DefaultTTL)
+	ident := connection.identity
+	cache := connection.toolCache(connection.profile(profileName))
 	var lister discovery.ToolLister
-	if client != nil {
-		lister = client
+	if connection.mcpClient != nil {
+		lister = connection.mcpClient
 	}
 	setup := NewDynamicRegistrySetup(lister, cache,
 		WithTokenManager(ident.TokenManager),
@@ -370,7 +369,7 @@ func ResolveMappedCommands(ctx context.Context) []types.MappedCommand {
 	)
 	tools, _ := setup.resolveTools(ctx)
 	commands, _ := mapAndSanitizeTools(tools, MeegleGlobalFlags)
-	return append(commands, localMappedCommands()...)
+	return append(commands, localMappedCommands()...), nil
 }
 
 // rootCustomizer sets the root command description and adds static subcommands.
@@ -591,17 +590,53 @@ func buildMcpClient(cfg MeegleConfig, profileName string) (*mcpclient.Client, Re
 	return NewMCPClientFromIdentity(ident), ident
 }
 
-func buildCLIClient(ctx context.Context, cfg MeegleConfig, profileName string, httpClient *http.Client, version string) (*mcpclient.Client, ResolvedIdentity, error) {
-	ctx = auth.WithHTTPClient(ctx, httpClient)
-	ident, err := ResolveCLIIdentity(ctx, cfg, profileName)
+type cliConnection struct {
+	mcpClient *mcpclient.Client
+	identity  ResolvedIdentity
+}
+
+func (c cliConnection) profile(fallback string) string {
+	if c.identity.ProfileName != "" {
+		return c.identity.ProfileName
+	}
+	return fallback
+}
+
+func (c cliConnection) toolCache(profile string) *ToolCache {
+	target := GetServerURL(MeegleConfig{Host: c.identity.Host})
+	key := c.identity.routing.Fingerprint(target, headerMapToHTTP(c.identity.Headers))
+	return newRoutedToolCache(GetCacheDir(), profile, key, DefaultTTL)
+}
+
+func buildCLIConnection(ctx context.Context, profileName string, httpClient *http.Client, version string, mcp bool) (cliConnection, error) {
+	cfg, err := LoadConfig(profileName)
 	if err != nil {
-		return nil, ResolvedIdentity{}, err
+		return cliConnection{}, &cliConfigResolutionError{cause: err}
 	}
-	if ident.Host == "" || ident.Token == "" {
-		return nil, ident, nil
+	ctx = auth.WithHTTPClient(ctx, httpClient)
+	ident, err := resolveCLICommandIdentity(ctx, cfg, profileName, mcp)
+	if err != nil {
+		return cliConnection{}, err
 	}
-	ident.MCPUserAgent = mcpclient.BuildUserAgentForVersion(version, ident.UserAgentCaller)
-	return NewMCPClientFromIdentity(ident, mcpclient.WithHTTPClient(httpClient)), ident, nil
+	if ident.Host != "" && ident.Token != "" {
+		ident.MCPUserAgent = mcpclient.BuildUserAgentForVersion(version, ident.UserAgentCaller)
+	}
+	if !mcp {
+		return cliConnection{identity: ident}, nil
+	}
+	return newCLIConnection(ident, httpClient), nil
+}
+
+func newCLIConnection(ident ResolvedIdentity, base *http.Client) cliConnection {
+	return cliConnection{
+		mcpClient: NewCLIMCPClientFromIdentity(ident, base),
+		identity:  ident,
+	}
+}
+
+// NewCLIMCPClientFromIdentity uses the resolved profile routing for CLI MCP probes.
+func NewCLIMCPClientFromIdentity(ident ResolvedIdentity, base *http.Client) *mcpclient.Client {
+	return NewMCPClientFromIdentity(ident, mcpclient.WithHTTPClient(ident.routing.WrapClient(base)))
 }
 
 // NewMCPClientFromIdentity builds an MCP client directly from an already
@@ -669,9 +704,20 @@ type ProductConfig struct {
 	BusinessClient *mcpclient.Client
 	FileClient     *http.Client
 	CustomizeRoot  cliapp.RootCommandCustomizer
+	// Optional host-owned lifecycle; nil preserves the default product behavior.
+	ContextDecorator cliapp.ContextDecorator
+	BeforeExecute    cliapp.BeforeExecuteHook
+	AfterExecute     cliapp.AfterExecuteHook
+	// A CLI API runtime may supply a product-owned session and error policy.
+	// Ordinary MCP commands use the explicit business and file clients.
+	CLIAPIRuntime CommandRuntime
 	// Handlers are selected only by nodes tagged ExecutorKindHandler. The map
 	// is copied at construction; closures own their dependencies and cleanup.
 	Handlers map[string]executor.Handler
+	// MCPRequest prepares command-local delivery controls before dispatch.
+	MCPRequest func(context.Context, *router.ParsedCommand, map[string]any) error
+	// MCPResult processes an acquired response while preserving its business receipt.
+	MCPResult func(context.Context, *router.ParsedCommand, map[string]any, *executor.RawResult)
 }
 
 // NewProductApp reuses the standard command pipeline with explicit dependencies.
@@ -687,6 +733,9 @@ func NewProductApp(ctx context.Context, cfg ProductConfig) (app *cliapp.App, err
 	}
 	if strings.TrimSpace(cfg.Name) == "" || nilProductDependency(cfg.Registry) || cfg.BusinessClient == nil || cfg.FileClient == nil {
 		return nil, meerrors.NewClientError("CLIENT_MISCONFIGURED", "product name, registry, business client and file client are required")
+	}
+	if cfg.CLIAPIRuntime != nil && nilProductDependency(cfg.CLIAPIRuntime) {
+		return nil, meerrors.NewClientError("CLIENT_MISCONFIGURED", "product runtime must not be typed nil")
 	}
 	// Setup and root customization are synchronous extension boundaries. A
 	// cooperative context bounds them; no goroutine is left behind on return.
@@ -709,7 +758,7 @@ func NewProductApp(ctx context.Context, cfg ProductConfig) (app *cliapp.App, err
 	if err != nil {
 		return nil, err
 	}
-	tree, err = productCommandTree(tree, handlers)
+	tree, err = productCommandTree(tree, handlers, cfg.CLIAPIRuntime != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -720,6 +769,8 @@ func NewProductApp(ctx context.Context, cfg ProductConfig) (app *cliapp.App, err
 		cliapp.WithSetup(registry.NewStaticSetup(tree)),
 		cliapp.WithPipelineFactory(productPipelineFactory(cfg, tree.GlobalFlags)),
 		cliapp.WithRootCommandCustomizer(cfg.CustomizeRoot),
+		cliapp.WithContextDecorator(cfg.ContextDecorator),
+		cliapp.WithExecutionHooks(cfg.BeforeExecute, cfg.AfterExecute),
 	)
 	if err != nil {
 		return nil, err

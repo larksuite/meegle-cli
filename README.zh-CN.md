@@ -526,9 +526,8 @@ meegle attachment +download "$URL" \
 `CLIENT_FILE_SIGN_MISMATCH` 错误（无法校验时为 `CLIENT_FILE_SIGN_UNVERIFIED`）；
 两者都是临时问题，重试即可。
 
-**自定义头 / 环境路由**：当前 profile 配置的自定义头会同时作用于下载 GET 与预处理调用，
-从而用环境路由头把整条下载固定到同一环境。GET 前会剥掉 auth 相关头，
-确保 token 不会发到对象存储所在的主机。
+要为 MCP 和文件请求设置环境路由，请配置 [`routing_headers`](#路由-header)。
+下载 GET 也会使用当前 profile 的普通自定义 Header，并提前剥除凭证 Header。
 
 `+upload` 输出 JSON 对象，包含 file_token 与文件元信息：
 
@@ -601,6 +600,8 @@ meegle workitem get --work-item-id 12345 --project-key PROJ
 $ meegle workflow list-state-transitions --project-key demo --work-item-id 1 --dry-run
 missing required parameters: --user-key, --work-item-type
 ```
+
+必填参数、附件快捷命令和批量命令的错误建议使用当前 CLI 名称；未提供产品名称时回退为 `meegle`。
 
 ### --set key=value（通用）
 
@@ -897,6 +898,10 @@ meegle auth login
 
 自动打开浏览器完成 OAuth 授权。如果浏览器未打开，终端会显示授权地址，手动复制即可。
 
+在交互式终端中，Linux 的 `DISPLAY` 和 `WAYLAND_DISPLAY` 均为空，或 Linux / macOS 存在 `SSH_CONNECTION` 或 `SSH_TTY` 时，会自动使用 Device Code 登录并提示原因。本机有图形界面时仍使用浏览器登录；非交互式命令仍需显式传入 `--device-code`。
+
+站点明确不支持 Device Code 时，自动选择的登录流程会回退到浏览器登录并提示原因。远程浏览器登录仍需要可访问的浏览器和回调端口转发。显式 `--device-code` 和分阶段登录不会回退；其他失败仍按原样返回。
+
 ### Device Code 登录（无浏览器环境）
 
 ```bash
@@ -1014,6 +1019,22 @@ export MEEGLE_ACCESS_TOKEN_HEADER=x-meegle-auth
 - 引用的环境变量未设置或为空时，需要凭证的业务命令会 **fail fast**，错误信息会带上字段路径和变量名；`--help`、`version`、`auth login --help`、`config set` 等自救入口仍可运行，方便修复 profile。
 - 当配置了 `user_access_token` 时，它会覆盖 `meegle auth login` 在本地 keychain 里写入的令牌。由于这种模式下没有本地 refresh 能力，服务端返回 401 时需要自行轮转环境变量值。
 
+### 路由 Header
+
+当前 profile 可选配 `routing_headers`，用于 MCP 目录发现、工具调用和附件上传下载。
+同一份配置可以同时包含整串 `${VAR}` 模板和固定字符串。
+
+```bash
+export MEEGLE_ROUTE=preview-a
+meegle config set routing_headers '{"X-Example-Route":"${MEEGLE_ROUTE}","X-Example-Preview":"1"}'
+```
+
+CLI 为发往该 profile 的 HTTPS 主机和端口的每个请求及文件分片添加这些 Header。
+启用路由后，如果主机覆盖配置将 MCP 请求指向其他 HTTPS 主机或端口，CLI 会报配置错误。
+CLI 会逐次检查重定向，跨源跳转时省略这些 Header。请求已设置的同名 Header 优先。
+路由配置禁止使用 `Authorization`、`Cookie` 和当前配置的凭证 Header。
+目录发现和 `meegle inspect` 按解析后的路由共用缓存。
+
 ### 多环境 Profile
 
 支持管理多个环境配置（不同站点、不同账号），每个 profile 独立存储 host 和认证信息。
@@ -1040,7 +1061,7 @@ meegle config profile delete staging
 
 ## 企业 CLI 扩展
 
-源码内的产品装配可以独立选择目录、业务客户端、文件客户端、普通命令、shortcut 和已有结果转换。这些接口位于 `internal/products/meegle`，供同一 Go Module 内的产品使用；外部 Go Module 继续使用公开扩展包。普通必填参数、附件和批量错误建议，以及后端错误中替换工具名的命令文本，使用当前 CLI 名称，缺失时回退 `meegle`。显式批量帮助描述绑定工具，不假设 Meegle 命令路径。每次执行创建新的 App，顺序复用可能残留 flag 值。详见[装配契约](./docs/design/CLI-EXTENSION-ARCHITECTURE.md#显式产品装配)。
+源码内的产品装配可以独立选择目录、业务客户端、文件客户端、普通命令、shortcut 和已有结果转换。这些接口位于 `internal/products/meegle`，供同一 Go Module 内的产品使用；外部 Go Module 继续使用公开扩展包。普通必填参数、附件和批量错误建议，以及后端错误中替换工具名的命令文本，使用当前 CLI 名称，缺失时回退 `meegle`。显式批量帮助描述绑定工具，不假设 Meegle 命令路径。普通 MCP 命令使用已注入的业务和文件客户端。产品可以按需传入 CLI API runtime、上下文装饰器和执行生命周期钩子；CLI API 命令需要对应 runtime，未传入钩子时沿用既有行为。可选的结构化工具错误映射在组合命令处理失败调用之前执行；返回 nil 时保留原始错误。每次执行创建新的 App，顺序复用可能残留 flag 值。详见[装配契约](./docs/design/CLI-EXTENSION-ARCHITECTURE.md#显式产品装配)。
 
 企业可以直接依赖本 Go Module，注册可信的进程内适配器并构建自己的 `meegle` 二进制，无需修改官方仓库。V1 提供三个扩展点：
 
@@ -1048,7 +1069,13 @@ meegle config profile delete staging
 - `extension/transport` 观察或阻断 CLI HTTP 请求，同时保留重定向和 TLS 防降级约束。Provider 和 Hook 回调有 30 秒安全超时，但真实 MCP、OAuth 和附件请求继续使用调用方 Context 与原 HTTP Client timeout，因此启用扩展不会截断大文件上传下载或慢服务端操作；可信的进程内前置 Hook 会看到注入凭证后的真实请求，技术上可以修改认证 Header，CLI 不提供进程内隔离也不会冻结 Header 值；后置 Hook 只接收 `Body=http.NoBody`、TLS 状态也已复制的隔离元数据快照，阻塞的 Hook 不会消费、占住或修改真实响应流；携带默认 Bearer 或自定义 Token Header 的 MCP 请求都保留 10 跳上限，且不会被重定向到原始精确 origin 之外。
 - `extension/platform` 观察、包装或限制静态命令和 MCP 动态发现命令。插件元数据/Install 和每个 Startup Hook 都有两秒安全边界；fail-open 插件超时后跳过，fail-closed 会终止 CLI，迟到注册会被忽略。Restrict 插件必须 fail-closed；手写插件如果同时声明 `Restricts=true` 和 `FailurePolicy=FailOpen`，CLI 会启动失败，不会静默跳过策略。
 
-企业插件声明 `RequireCLI` 时，入口应调用 `cmd.ExecuteWithVersion(version)`；`cmd.Execute()` 仍是兼容的默认入口。`dev` 构建会按设计拒绝版本约束，兼容性错误会提示改用 `ExecuteWithVersion`，不会绕过 fail-closed 校验。扩展在编译时链接，不支持运行时下载插件；SDK 也不会加载 CLI 的全局扩展注册表。完整用法见[扩展示例](./examples/README.md)和[架构契约](./docs/design/CLI-EXTENSION-ARCHITECTURE.md)。
+本模块内的产品可通过 `NewProductApp` 显式装配命令注册器、业务客户端及文件客户端。产品自行提供命令定义、shortcut 绑定、身份及可选生命周期 Hook；官方 CLI 保持既有默认行为。业务请求发送可以独立于文件字节传输接入其他后端，发送实现负责其 HTTP 安全策略。
+
+显式产品的 MCP 请求前钩子失败时停止发送，并返回结构化错误。结果钩子失败时，错误的 `meta.receipt` 保留已取得的后端回执，同时保留 LogID、设置 `retryable=false`，执行后的关闭钩子仍运行，业务请求不重发。
+
+显式产品的请求 Sender 发生 error 类型的 panic 时，保留根因供安全的 `errors.Is` / `errors.As` 匹配，使取消和超时仍可被识别，panic 细节不进入公开输出。MCP 工具调用超时仍不可直接重试，再次提交前应先核对操作结果。
+
+企业插件声明 `RequireCLI` 时，入口应调用 `cmd.ExecuteWithVersion(version)`；`cmd.Execute()` 仍是兼容的默认入口。本 Go Module 内的独立产品使用 `cmd.ExecuteWithAppFactory(version, private.NewApp)` 显式绑定私有 App，共用信号处理和退出语义。每次执行接收独立的 Context、版本和参数，并创建新的 App；产品要求禁用官方诊断时，在进入执行器前设置进程级 `MEEGLE_TELEMETRY=disabled`，保存的官方设置不变。`dev` 构建会按设计拒绝版本约束，兼容性错误会提示改用 `ExecuteWithVersion`，不会绕过 fail-closed 校验。扩展在编译时链接，不支持运行时下载插件；SDK 也不会加载 CLI 的全局扩展注册表。完整用法见[扩展示例](./examples/README.md)和[架构契约](./docs/design/CLI-EXTENSION-ARCHITECTURE.md)。
 
 扩展版二进制可通过 `meegle extension doctor|credentials|transport|plugins|policy|discovery` 查看脱敏后的诊断信息。Credential 与 Transport 诊断会区分 `not-evaluated`、`active`、`failed`，离线诊断不会为了显示状态而重新调用 Provider。Restrict 同样治理这些命令；需要保留排障入口时，readonly Allow 列表应包含 `extension/**`。
 Policy 拒绝遵循显式结构化输出格式，并使用稳定错误码 `CLIENT_COMMAND_DENIED`。CLI App 构造前发生的 Credential 与 Platform 失败也遵循显式 JSON/NDJSON 输出，分别暴露 `CLIENT_CREDENTIAL_RESOLUTION_FAILED` 或 `CLIENT_EXTENSION_INSTALL_FAILED`，不会退化成纯文本。
@@ -1057,6 +1084,15 @@ Policy 拒绝遵循显式结构化输出格式，并使用稳定错误码 `CLIEN
 新增工具采用 `resource__method` 名称时，使用 `--refresh` 刷新命令目录后可生成 `meegle resource method`。两段原样保留：均以 ASCII 英文字母开头，可包含字母、数字、单下划线或连字符，且必须恰好有一个 `__` 分隔符。已有内置映射与 metadata 映射保持兼容。冲突 metadata、非法定义、保留路径和重复路径会被单项隔离并提供诊断；仅大小写不同的资源组冲突也会被拒绝。只注册所选目录中的工具，调用保留原始完整工具名称。名称解析能力本身不新增导出操作。公开 CLI 的缓存行为保持不变：服务端返回空目录时保留最近可用缓存；成功返回非空目录时按新目录移除已删除命令。
 
 动态发现支持 `"type": ["string", "null"]` 这类 nullable JSON Schema，并在 CLI/SDK 中按其非 null 类型注册参数。包含多个非 null 类型的 union 会被单项隔离，并输出稳定的 `unsupported_schema_union` 诊断，不影响其他工具。
+
+### 产品定制边界
+
+产品专属 CLI 应优先在自身可执行入口和产品装配层实现行为，复用已有装配机制及 Credential、Transport、Platform 扩展。只有这些机制无法满足明确需求时，才修改公共层。
+
+- 公共入口包、框架、运行时、公开扩展和开源 CLI 不得依赖私有产品模块，也不得加入其专属凭据、命令或默认配置。
+- 修改公共层的 PR 必须说明能力缺口、私有层实现和既有扩展为何不能满足、公共层改动为何必要，以及受影响产品和兼容性证据。
+- 必要的公共能力应保持通用，由产品显式启用，保留开源 CLI 的默认行为；不为假想产品增加抽象。
+- 同时验证公开 CLI 的兼容性和私有产品的目标行为。涉及依赖或发行时，还需核对公开入口依赖图和导出产物；私有产品详情不得进入公开文档和发行说明。
 
 ## 失败命令诊断
 
@@ -1132,3 +1168,5 @@ meegle auth login
 - [飞书开放平台应用服务商安全管理规范](https://open.feishu.cn/document/uAjLw4CM/uMzNwEjLzcDMx4yM3ATM/management-practice/app-service-provider-security-management-specifications)
 - [Lark User Terms of Service](https://www.larksuite.com/user-terms-of-service)
 - [Lark Privacy Policy](https://www.larksuite.com/privacy-policy)
+
+

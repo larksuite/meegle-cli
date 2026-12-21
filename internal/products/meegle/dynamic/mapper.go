@@ -97,6 +97,23 @@ var fallbackTable = map[string]fallbackEntry{
 }
 
 func MapTool(tool types.ToolDefinition) types.MappedCommand {
+	return mapTool(tool, false)
+}
+
+// MapToolWithServerMetadata prefers existing directory hints, then built-in mappings.
+func MapToolWithServerMetadata(tool types.ToolDefinition) types.MappedCommand {
+	return mapTool(tool, true)
+}
+
+func mapTool(tool types.ToolDefinition, preferMetadata bool) types.MappedCommand {
+	if !IsFallbackTool(tool.Name) && strings.Contains(tool.Name, "__") {
+		command, _ := MapToolName(tool)
+		return command
+	}
+	if preferMetadata && tool.Issue == nil && tool.Metadata != nil && tool.Metadata.Resource != "" && tool.Metadata.Method != "" {
+		return types.MappedCommand{Resource: tool.Metadata.Resource, Method: tool.Metadata.Method,
+			ToolName: tool.Name, Description: tool.Description, Parameters: tool.Parameters, HasFields: fallbackTable[tool.Name].hasFields}
+	}
 	if tool.Issue != nil {
 		return types.MappedCommand{}
 	}
@@ -113,10 +130,6 @@ func MapTool(tool types.ToolDefinition) types.MappedCommand {
 			ToolName: tool.Name, Description: desc,
 			Parameters: tool.Parameters, HasFields: entry.hasFields,
 		}
-	}
-	if strings.Contains(tool.Name, "__") {
-		command, _ := MapToolName(tool)
-		return command
 	}
 	if tool.Metadata != nil && tool.Metadata.Resource != "" && tool.Metadata.Method != "" {
 		return types.MappedCommand{

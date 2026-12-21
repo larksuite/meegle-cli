@@ -152,7 +152,7 @@ func (runtime *MCPRuntime) Execute(ctx context.Context, state *pipeline.Pipeline
 	if state.Parsed.Node.Meta.Tags[TagAttachmentShortcut] != "" {
 		return (&AttachmentShortcutStep{}).Execute(ctx, state)
 	}
-	if err := (&McpExecutorStep{CommandsFunc: runtime.CommandsFunc}).Execute(ctx, state); err != nil {
+	if err := (&McpExecutorStep{CommandsFunc: runtime.CommandsFunc, dependencies: runtime.dependencies}).Execute(ctx, state); err != nil {
 		return err
 	}
 	return (&AutoPaginateStep{CommandsFunc: runtime.CommandsFunc}).Execute(ctx, state)

@@ -9,10 +9,16 @@ import (
 	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	meegle "github.com/larksuite/meegle-cli/internal/products/meegle"
+	"github.com/larksuite/meegle-cli/internal/products/meegle/auth"
+	meerrors "github.com/larksuite/meegle-cli/internal/products/meegle/errors"
 	"github.com/larksuite/meegle-cli/internal/products/meegle/mcpclient"
 )
 
@@ -166,5 +172,202 @@ func TestBuildStatusResult_ReusesCLIIdentitySnapshot(t *testing.T) {
 	}
 	if verifyCalls != 1 || !result.Authenticated {
 		t.Fatalf("verifyCalls = %d, result = %+v", verifyCalls, result)
+	}
+}
+
+// TestAutoDeviceCodeReason pins the headless/SSH fallback matrix for the
+// default interactive login: display-less Linux and SSH sessions on
+// Linux/macOS fall back to Device Code, graphical local desktops and
+// Windows keep the browser flow.
+func TestAutoDeviceCodeReason(t *testing.T) {
+	cases := []struct {
+		name   string
+		goos   string
+		env    map[string]string
+		reason bool
+	}{
+		{
+			name:   "linux without display",
+			goos:   "linux",
+			env:    map[string]string{},
+			reason: true,
+		},
+		{
+			name: "linux with DISPLAY",
+			goos: "linux",
+			env:  map[string]string{"DISPLAY": ":0"},
+		},
+		{
+			name: "linux with WAYLAND_DISPLAY",
+			goos: "linux",
+			env:  map[string]string{"WAYLAND_DISPLAY": "wayland-0"},
+		},
+		{
+			name:   "linux over ssh with display",
+			goos:   "linux",
+			env:    map[string]string{"DISPLAY": ":10", "SSH_CONNECTION": "1.2.3.4 1 5.6.7.8 22"},
+			reason: true,
+		},
+		{
+			name:   "macos over ssh",
+			goos:   "darwin",
+			env:    map[string]string{"SSH_TTY": "/dev/ttys001"},
+			reason: true,
+		},
+		{
+			name: "macos local",
+			goos: "darwin",
+			env:  map[string]string{},
+		},
+		{
+			name: "windows remote desktop",
+			goos: "windows",
+			env:  map[string]string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			getenv := func(k string) string { return tc.env[k] }
+			got := autoDeviceCodeReason(tc.goos, getenv)
+			if tc.reason && got == "" {
+				t.Errorf("autoDeviceCodeReason(%s, %v) = \"\", want a fallback reason", tc.goos, tc.env)
+			}
+			if !tc.reason && got != "" {
+				t.Errorf("autoDeviceCodeReason(%s, %v) = %q, want empty (browser flow)", tc.goos, tc.env, got)
+			}
+		})
+	}
+}
+
+// TestRunInteractiveLogin_NoTTYKeepsBrowserRejection pins that the headless
+// fallback never weakens the pre-existing guard: without a TTY the default
+// flow still refuses with INTERACTIVE_BROWSER_REQUIRED before any browser or
+// device flow is attempted.
+func TestRunInteractiveLogin_NoTTYKeepsBrowserRejection(t *testing.T) {
+	const childEnv = "MEEGLE_TEST_NO_TTY_LOGIN"
+	if os.Getenv(childEnv) != "1" {
+		child := exec.Command(os.Args[0], "-test.run=^TestRunInteractiveLogin_NoTTYKeepsBrowserRejection$")
+		child.Env = append(os.Environ(), childEnv+"=1", "HOME="+t.TempDir(),
+			"PATH="+t.TempDir(), "MEEGLE_TELEMETRY=disabled", "SSH_CONNECTION=1.2.3.4 1 5.6.7.8 22")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("isolated non-TTY login test: %v\n%s", err, output)
+		}
+		return
+	}
+	ctx := auth.WithHTTPClient(context.Background(), &http.Client{Transport: loginRoundTripper(func(*http.Request) (*http.Response, error) {
+		return nil, stderrors.New("unexpected auth request without TTY")
+	})})
+	err := runInteractiveLogin(ctx, "profile", "", meegleConfig{Host: "example.com"}, nil, false)
+	if err == nil {
+		t.Fatal("runInteractiveLogin without TTY must fail, got nil")
+	}
+	var clientErr *meerrors.MeegleError
+	if !stderrors.As(err, &clientErr) || clientErr.Code != "INTERACTIVE_BROWSER_REQUIRED" {
+		t.Fatalf("error = %v, want INTERACTIVE_BROWSER_REQUIRED MeegleError", err)
+	}
+}
+
+type loginRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f loginRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Exercise the login entry with a real TTY and a scoped transport. Probes stop
+// before browser launch or token storage, so no host credentials are accessed.
+func TestRunInteractiveLogin_DeviceCodeSelection(t *testing.T) {
+	const childEnv = "MEEGLE_TEST_LOGIN_SCENARIO"
+	if scenario := os.Getenv(childEnv); scenario != "" {
+		testDeviceCodeSelection(t, scenario)
+		return
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("automatic Device Code selection applies to Linux and macOS")
+	}
+	script, err := exec.LookPath("script")
+	if err != nil {
+		t.Fatal("PTY test requires script:", err)
+	}
+	for _, scenario := range []string{"automatic unsupported", "explicit unsupported", "device request failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			args := []string{"-q", "/dev/null", os.Args[0], "-test.run=^TestRunInteractiveLogin_DeviceCodeSelection$"}
+			if runtime.GOOS == "linux" {
+				command := "'" + strings.ReplaceAll(os.Args[0], "'", "'\"'\"'") + "' -test.run=^TestRunInteractiveLogin_DeviceCodeSelection$"
+				args = []string{"-q", "-e", "-c", command, "/dev/null"}
+			}
+			child := exec.CommandContext(ctx, script, args...)
+			child.Env = append(os.Environ(), childEnv+"="+scenario, "HOME="+t.TempDir(),
+				"MEEGLE_TELEMETRY=disabled", "SSH_CONNECTION=1.2.3.4 1 5.6.7.8 22", "DISPLAY=:0")
+			if output, err := child.CombinedOutput(); err != nil {
+				t.Fatalf("TTY login probe: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+func testDeviceCodeSelection(t *testing.T, scenario string) {
+	t.Helper()
+	browserReached := stderrors.New("browser registration reached")
+	deviceFailed := stderrors.New("device request failed")
+	var paths []string
+	client := &http.Client{Transport: loginRoundTripper(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		if r.Header.Get("X-Test-Route") != "route" {
+			t.Fatal("login request lost profile headers")
+		}
+		body := `{"client_id":"fixture-client"}`
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			meta := map[string]string{"issuer": "https://example.com", "authorization_endpoint": "https://example.com/authorize",
+				"token_endpoint": "https://example.com/token", "registration_endpoint": "https://example.com/register"}
+			if scenario == "device request failure" {
+				meta["device_authorization_endpoint"] = "https://example.com/device"
+			}
+			encoded, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = string(encoded)
+		case "/register":
+			var registration struct {
+				RedirectURIs []string `json:"redirect_uris"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&registration); err != nil {
+				t.Fatal(err)
+			}
+			if len(registration.RedirectURIs) > 0 {
+				return nil, browserReached
+			}
+		case "/device":
+			return nil, deviceFailed
+		default:
+			t.Fatalf("unexpected auth request: %s", r.URL)
+		}
+		recorder := httptest.NewRecorder()
+		_, _ = recorder.WriteString(body)
+		return recorder.Result(), nil
+	})}
+	ctx := auth.WithHTTPClient(context.Background(), client)
+	err := runInteractiveLogin(ctx, "profile", "", meegleConfig{Host: "example.com"}, http.Header{"X-Test-Route": {"route"}}, scenario == "explicit unsupported")
+	wantPaths := "/.well-known/oauth-authorization-server"
+	switch scenario {
+	case "automatic unsupported":
+		if !stderrors.Is(err, browserReached) {
+			t.Fatalf("error = %v, want browser registration probe", err)
+		}
+		wantPaths += ",/.well-known/oauth-authorization-server,/register"
+	case "explicit unsupported":
+		var loginErr *meerrors.MeegleError
+		if !stderrors.As(err, &loginErr) || loginErr.Code != "DEVICE_FLOW_UNSUPPORTED" {
+			t.Fatalf("error = %v, want DEVICE_FLOW_UNSUPPORTED", err)
+		}
+	case "device request failure":
+		if !stderrors.Is(err, deviceFailed) {
+			t.Fatalf("error = %v, want device request failure", err)
+		}
+		wantPaths += ",/register,/device"
+	}
+	if got := strings.Join(paths, ","); got != wantPaths {
+		t.Fatalf("auth requests = %s, want %s", got, wantPaths)
 	}
 }

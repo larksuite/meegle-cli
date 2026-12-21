@@ -37,6 +37,7 @@ type McpExecutorStep struct {
 	// CommandsFunc returns the mapped commands for error message sanitization.
 	// Injected by the pipeline factory to avoid package-level mutable state.
 	CommandsFunc func() []types.MappedCommand
+	dependencies *ProductConfig
 }
 
 func (s *McpExecutorStep) Name() string { return "mcp_executor" }
@@ -62,6 +63,11 @@ func (s *McpExecutorStep) Execute(ctx context.Context, state *pipeline.PipelineC
 		return err
 	}
 
+	if s.dependencies != nil && s.dependencies.MCPRequest != nil {
+		if err := s.prepareRequest(ctx, state.Parsed, snakeParams); err != nil {
+			return err
+		}
+	}
 	unknownParams := findUnknownParams(state, snakeParams)
 
 	// --dry-run: return the payload that would be sent to the backend without
@@ -126,8 +132,81 @@ func (s *McpExecutorStep) Execute(ctx context.Context, state *pipeline.PipelineC
 			Data:     data,
 			Metadata: metadata,
 		}
+		if s.dependencies != nil && s.dependencies.MCPResult != nil {
+			return s.processResult(ctx, state, snakeParams)
+		}
 	}
 	return nil
+}
+
+func (s *McpExecutorStep) prepareRequest(ctx context.Context, command *router.ParsedCommand, params map[string]any) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			cause, _ := recovered.(error)
+			err = meerrors.NewClientError("CLIENT_MCP_REQUEST_HOOK_FAILED", "MCP request hook failed").WithCause(cause)
+		}
+	}()
+	if err := s.dependencies.MCPRequest(ctx, command, params); err != nil {
+		if nilProductDependency(err) {
+			return meerrors.NewClientError("CLIENT_MCP_REQUEST_HOOK_FAILED", "MCP request hook returned an invalid error")
+		}
+		return handlerExecutionError(err)
+	}
+	return ctx.Err()
+}
+
+func (s *McpExecutorStep) processResult(ctx context.Context, state *pipeline.PipelineContext, params map[string]any) (err error) {
+	receipt, err := snapshotMCPResult(state.Result)
+	if err != nil {
+		return meerrors.NewClientError("CLIENT_MCP_RESULT_HOOK_FAILED", "MCP result could not be preserved").WithRetryable(false).WithCause(err)
+	}
+	// Keep the acquired receipt independent of callback mutations and marshalers.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			cause, _ := recovered.(error)
+			err = meerrors.NewClientError("CLIENT_MCP_RESULT_HOOK_FAILED", "MCP result hook failed").WithCause(cause)
+		}
+		if err != nil {
+			state.Result = receipt
+			logID, _ := receipt.Metadata["logid"].(string)
+			err = &mcpResultHookError{
+				MeegleError: meerrors.NewClientError("CLIENT_MCP_RESULT_HOOK_FAILED", "MCP result processing failed after a backend response; check the receipt before submitting again").WithRetryable(false).WithLogID(logID).WithCause(err),
+				receipt:     receipt.Data,
+			}
+		}
+	}()
+	s.dependencies.MCPResult(ctx, state.Parsed, params, state.Result)
+	state.Result, err = snapshotMCPResult(state.Result)
+	return err
+}
+
+func snapshotMCPResult(result *executor.RawResult) (*executor.RawResult, error) {
+	data, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	var snapshot executor.RawResult
+	if err := jsonvalue.Unmarshal(data, &snapshot); err != nil {
+		return nil, err
+	}
+	snapshot.PreserveOnCancel = result.PreserveOnCancel
+	return &snapshot, nil
+}
+
+type mcpResultHookError struct {
+	*meerrors.MeegleError
+	receipt any
+}
+
+func (err *mcpResultHookError) Unwrap() error { return err.MeegleError }
+
+func (err *mcpResultHookError) ErrorMetadata() map[string]any {
+	metadata := err.MeegleError.ErrorMetadata()
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	metadata["receipt"] = err.receipt
+	return metadata
 }
 
 func observeBackend(ctx context.Context, service, operation, logID string, err error) {

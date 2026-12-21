@@ -10,6 +10,24 @@ import (
 	"testing"
 )
 
+func TestIsUnauthorizedRecognizesExplicitRejectionOnly(t *testing.T) {
+	for _, row := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false}, {(*MeegleError)(nil), false},
+		{NewClientError("AUTH_REJECTED", "rejected"), true},
+		{NewClientError("AUTH_EXPIRED", "expired"), true},
+		{NewServerError("SERVER_HTTP_ERROR", "unauthorized").WithHTTPStatus(401), true},
+		{NewServerError("SERVER_HTTP_ERROR", "forbidden").WithHTTPStatus(403), false},
+		{NewServerError("SERVER_CALL_FAILED", "permission denied"), false},
+	} {
+		if got := IsUnauthorized(row.err); got != row.want {
+			t.Fatalf("err=%v unauthorized=%v want=%v", row.err, got, row.want)
+		}
+	}
+}
+
 func TestMeegleErrorPreservesWrappedCause(t *testing.T) {
 	cause := errors.New("provider unavailable")
 	err := NewClientError("CLIENT_EXTENSION_INSTALL_FAILED", "extension startup failed").WithCause(cause)

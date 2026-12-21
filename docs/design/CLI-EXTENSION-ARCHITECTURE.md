@@ -123,9 +123,13 @@ CLI 可通过 `meegle extension discovery` 或 `meegle extension doctor` 查看�
 
 `NewProductApp` 供本 Go Module 内的产品装配层调用，位于 `internal/products/meegle`；它不是可由外部 Go Module 导入的新插件包。官方 `NewCLIAppContext` 入口继续使用原身份、配置、目录缓存、静态命令及扩展流程。
 
+本模块内的独立产品入口注册自身 Credential 后，使用 `cmd.ExecuteWithAppFactory(version, private.NewApp)` 显式绑定私有工厂；共享执行器接收每次执行的 Context、版本及参数并管理信号和退出。取消退出 130，普通失败遵循现有错误格式，未捕获的 panic 转换为 `INTERNAL_PANIC`，以脱敏文本 `Meegle CLI encountered an internal error` 输出并退出 1。产品要求禁用官方诊断时，在进入执行器前设置进程级 `MEEGLE_TELEMETRY=disabled`，不得改写保存的官方配置。官方默认工厂不承担私有产品选择。
+
 - `ProductConfig.Registry` 接收独立目录来源。自定义产品优先使用 `NewCommandRegistry` 接收已经完成映射和选择的定义；只有需要 Meegle 既有目录策略时才复用 `NewDynamicRegistrySetup(ToolLister, cache, ...)`。显式注册的空集合表示不注册命令；shortcut 不会自动添加。目录错误直接返回，不会由产品装配入口重新选择目录或身份；DynamicRegistrySetup 保留 Meegle fallback 映射、保留路径校验及 user me、批量、附件 shortcut 自动注入，缓存和降级由既有选项决定；它不是中性的目录映射器。调用方保留该实例，在 App 构造后调用 `MappingIssues()` 获取被隔离工具的诊断；App 不会自动展示这些诊断。
 - `BusinessClient` 复用 `mcpclient.New` 和 `WithHTTPClient`，用于普通请求、批量、分页及附件预处理。必填的 `FileClient` 单独负责附件字节传输。客户端由调用方持有，需在 App 生命周期内保持有效，不应在并发使用时修改。
 - `Identity` 提供已解析的附件路由头；业务鉴权由 BusinessClient 管理，不会重新解析本地配置。头部和命令定义在构造时复制。默认认证头和指定认证头不会转发到下载地址。
+- `ContextDecorator`、`BeforeExecute`、`AfterExecute` 可接入调用方已有的上下文和生命周期；不传时保持默认行为。产品自行安装平台扩展并使用 `CustomizeRoot` 装配；`NewExtensionCommand` 可复用既有只读诊断。
+- `MCPRequest` 和 `MCPResult` 同步执行，须配合调用方 Context。请求前钩子异常返回结构化错误并停止发送；结果钩子异常或返回不可序列化结果时，错误的 `meta.receipt` 保留钩子执行前的回执，`meta.logid` 保留后端 LogID，`retryable=false`，执行后的关闭钩子仍运行。业务请求不重发，panic 详情不进入输出。
 - `CommandDefinition.Result` 和当前用户 shortcut 的 `Result` 可选择默认行为、原始结果或现有当前用户转换；批量与附件继续使用其固定结果结构。`ShortcutBinding` 明确提供场景种类、依赖工具名和参数定义，不要求同时暴露该工具的普通命令。
 - `DecodeToolDirectory` 接收 `{"tools":[...]}` 结果对象，保留 8 MiB 总输入、256 KiB 单工具、2048 个工具及既有参数/schema 校验。非法工具继续作为诊断条目隔离，合法条目保留。调用方自行处理外层协议和 metadata 策略；入口没有忽略校验选项。
 
@@ -205,6 +209,8 @@ python3 scripts/compare-cli-exports.py \
 
 ## 显式 Go Handler 命令
 
+普通 MCP 命令复用默认执行流程，使用 `ProductConfig.BusinessClient` 和 `FileClient`，不重新解析身份或客户端。`ProductConfig.CLIAPIRuntime` 可选，用于提供产品专用的 CLI API 会话和错误策略；CLI API 节点仅在传入对应 runtime 时允许注册。typed nil runtime 在构造时拒绝。`ContextDecorator`、`BeforeExecute`、`AfterExecute` 可复用运行时上下文及执行生命周期，未传入时不增加钩子。装配方负责 runtime 的身份、客户端及错误策略；框架不重新选择身份。
+
 `ProductConfig.Handlers` 可选，类型为 `map[string]executor.Handler`。命令节点通过 `Meta.Tags[TagExecutorKind] = ExecutorKindHandler` 显式选择 Handler，并以 `HandlerRef` 查找实现；未声明执行类型的命令继续使用 MCP。空引用、缺失或 nil 实现、未知执行类型、命令路径或别名冲突均在产品构造时失败，不回退到其他执行路径或身份。
 
 Handler 可以位于现有命令树的任意层级，也可以与普通 Tool 命令共享同一父节点。公共层不规定业务 namespace、命名或筛选规则；这些策略由私有产品层维护。自定义 `ProductRegistry.Setup` 返回最终命令树，`MappedCommands` 保留工具定义快照用于既有提示；移除某个普通命令节点不需要删除 Handler 持有的工具定义或业务客户端。不要为了注册业务 Handler 扩展内置 `ShortcutKind`。
@@ -251,7 +257,7 @@ Handler 收到本次调用的 Context、合并后的参数和输出选项。参�
 
 Handler 返回 `executor.RawResult` 或 error，不直接输出最终 JSON，也不退出进程。nil 结果、结果内错误、typed nil 错误、panic 和不可序列化结果均失败；合法 JSON null 数据允许返回。Data/Metadata 在共享输出前转换为独立的 JSON 数据快照，数值保留为 `json.Number`，自定义序列化器不会在输出阶段重复调用。`--select`、`--envelope`、格式选项和错误输出继续由现有流程处理。
 
-注册集合和命令路由元数据由每个 App 独立保存，无全局 Handler 表。继续遵守“一次执行创建一个 App”；Handler 可调用独立 App，不能重入同一 App。闭包及客户端由调用方管理，复用时须满足自身的并发约束。Handler 与序列化器同步执行，必须配合 Context 并清理自己的资源；取消或超时后不发布成功结果，不承诺强制终止不配合取消的进程内代码。
+注册集合和命令路由元数据由每个 App 独立保存，无全局 Handler 表。继续遵守“一次执行创建一个 App”；Handler 可调用独立 App，不能重入同一 App。闭包及客户端由调用方管理，复用时须满足自身的并发约束。Handler 与序列化器同步执行，必须配合 Context 并清理自己的资源；默认在取消或超时后不发布成功结果。已取得写操作回执的 Handler 可显式设置 `RawResult.PreserveOnCancel=true`，继续完成回执快照和输出；执行前的取消检查仍有效，该标记不会恢复业务执行或触发重试。不承诺强制终止不配合取消的进程内代码。
 
 ## Go Handler 接入验收
 
@@ -262,7 +268,7 @@ Handler 返回 `executor.RawResult` 或 error，不直接输出最终 JSON，也
 | 默认行为 | 基线与候选开源 CLI 进程 | 命令、参数、请求、输出、错误、退出码一致 | `scripts/compare-cli-exports.py`，既有 CLI 集成测试 | PASS |
 | 显式 Handler | 产品 CLI → Handler / 本地 HTTP | 参数及 Handler 实收声明类型、输出选项、结果；与动态命令共存；隐藏普通命令仍可调用后端工具 | `TestProductHandler*` | PASS |
 | 无意外执行 | CLI help / inspect / dry-run / 参数校验 | Handler 与业务调用次数为零；缺失、非法及未知顶层参数执行前失败 | `TestProductHandler*` | PASS |
-| 失败与取消 | CLI 错误输出及 Handler Context | 缺失/nil 引用、返回错误、nil 结果、结果错误、不可序列化结果、panic、取消、超时；不回退 | `TestProductHandler*` | PASS |
+| 失败与取消 | CLI 错误输出及 Handler Context | 缺失/nil 引用、返回错误、nil 结果、结果错误、不可序列化结果、panic、取消、超时；显式标记的已取得写回执在取消后仍可输出；不回退 | `TestProductHandler*` | PASS |
 | 隔离与冲突 | 独立产品 App 与最终命令树 | 多级路径及祖先参数、相同引用不同实现、输入快照、路径/别名冲突、重入到独立实例、重复/乱序/race | `TestProductHandler*`，完整 race 与三轮乱序 | PASS |
 
 验证在与提交源码一致的干净目录运行，使用同一 Go 工具链和模块依赖。`scripts/review.sh`、全量 `go test ./... -race -count=1 -timeout 300s`、CI 指定扩展包的 `-shuffle=on -count=3`、开源导出扫描/构建/测试全部通过。`compare-cli-exports.py --baseline-ref cdec89e056931b6092bc6ceea3cebb58b909503c` 的 31 组二进制对照全部通过；基线和候选分别使用对应源码导出的目录。真实私有产品与 Sidecar 未联调。

@@ -531,11 +531,9 @@ validation or cannot be verified. On a failed check you get a
 `CLIENT_FILE_SIGN_MISMATCH` error (unverifiable response →
 `CLIENT_FILE_SIGN_UNVERIFIED`); both are transient, so just retry.
 
-**Custom headers / env routing**: any custom headers configured for the active
-profile are applied to the download GET as well as the preprocess call, so an
-environment-routing header pins the whole download to the same environment. Auth
-headers are stripped before the GET so the token never reaches the
-object-storage host.
+For environment routing on MCP and file requests, configure
+[`routing_headers`](#routing-headers). The download GET also uses the profile's
+ordinary custom headers after removing credential headers.
 
 `+upload` returns a JSON object with the file token and metadata:
 
@@ -612,6 +610,8 @@ original singular message.
 $ meegle workflow list-state-transitions --project-key demo --work-item-id 1 --dry-run
 missing required parameters: --user-key, --work-item-type
 ```
+
+Error suggestions for required inputs, attachment shortcuts and batch commands use the invoking CLI name, falling back to `meegle` when no product name is supplied.
 
 ### --set key=value (Generic)
 
@@ -932,6 +932,10 @@ meegle auth login
 
 Automatically opens the browser for OAuth authorization. If the browser doesn't open, the terminal displays the authorization URL for manual copying.
 
+In an interactive terminal, Linux with both `DISPLAY` and `WAYLAND_DISPLAY` unset, and SSH sessions on Linux or macOS (`SSH_CONNECTION` or `SSH_TTY` set), automatically use Device Code login and display the reason. Local graphical desktops keep browser login. Non-interactive commands must still pass `--device-code` explicitly.
+
+If the site explicitly reports that Device Code is unsupported, automatic selection falls back to browser login and displays the reason. Remote browser login still requires an accessible browser and callback forwarding. Explicit `--device-code` and phased login do not fall back; other failures are returned unchanged.
+
 ### Device Code Login (No Browser)
 
 ```bash
@@ -1050,6 +1054,26 @@ Rules:
 - When a referenced variable is unset or empty, commands that require credentials fail fast and report the field path and variable name. Recovery entry points such as `--help`, `version`, `auth login --help`, and `config set` remain available so the profile can be repaired.
 - When `user_access_token` is configured, it takes precedence over any token stored locally by `meegle auth login`. Because this mode has no refresh path, rotate the environment value yourself when the server returns 401.
 
+### Routing Headers
+
+Set optional `routing_headers` on the active profile to route MCP discovery,
+tool calls, and attachment uploads and downloads. Values can use whole-string
+`${VAR}` templates alongside fixed strings.
+
+```bash
+export MEEGLE_ROUTE=preview-a
+meegle config set routing_headers '{"X-Example-Route":"${MEEGLE_ROUTE}","X-Example-Preview":"1"}'
+```
+
+The CLI adds these headers to each request and file part sent to the profile's
+HTTPS host and port. With routing enabled, the CLI reports a configuration error
+if a host override changes the MCP target to another origin.
+It also checks each redirect and withholds the headers
+when the request crosses origins. Explicit request headers take precedence.
+Routing configuration rejects `Authorization`, `Cookie`, and the configured
+credential header. Directory discovery and `meegle inspect` use the same cache
+for each resolved route.
+
 ### Multi-Environment Profiles
 
 Manage multiple environment configurations (different sites, different accounts). Each profile stores its own host and auth credentials independently.
@@ -1076,7 +1100,7 @@ meegle config profile delete staging
 
 ## Enterprise CLI Extensions
 
-Source-level product assembly can independently select its directory, business client, file client, commands, shortcuts, and built-in result transforms. These interfaces live under `internal/products/meegle` for products built within this module; external Go modules continue to use the public extension packages. Ordinary required-input, attachment, and batch error suggestions, plus tool names rendered as commands in backend errors, use the invoking CLI name, falling back to `meegle` when absent. Explicit batch help describes the bound tool without assuming a Meegle command. Create a fresh App for each execution; sequential reuse can retain flag values. See the [assembly contract](./docs/design/CLI-EXTENSION-ARCHITECTURE.md#显式产品装配).
+Source-level product assembly can independently select its directory, business client, file client, commands, shortcuts, and built-in result transforms. These interfaces live under `internal/products/meegle` for products built within this module; external Go modules continue to use the public extension packages. Ordinary required-input, attachment, and batch error suggestions, plus tool names rendered as commands in backend errors, use the invoking CLI name, falling back to `meegle` when absent. Explicit batch help describes the bound tool without assuming a Meegle command. Ordinary MCP commands use the injected business and file clients. Products may optionally supply a CLI API runtime, a context decorator, and execution lifecycle hooks; CLI API commands require that runtime, and omitted hooks retain the existing behavior. An optional structured tool-error mapper runs before composite commands consume failed calls; returning nil preserves the original failure. Create a fresh App for each execution; sequential reuse can retain flag values. See the [assembly contract](./docs/design/CLI-EXTENSION-ARCHITECTURE.md#显式产品装配).
 
 Companies can depend on this Go module, register trusted in-process adapters, and build their own `meegle` binary without modifying the official repository. V1 supports three extension seams:
 
@@ -1084,7 +1108,13 @@ Companies can depend on this Go module, register trusted in-process adapters, an
 - `extension/transport` observes or blocks CLI HTTP requests while retaining redirect and TLS-downgrade protections. Provider and hook callbacks have a 30-second safety timeout, but the real MCP, OAuth, and attachment request keeps the caller's Context and original HTTP client timeout, so enabling an extension does not shorten large uploads, downloads, or slow server operations. Its trusted in-process pre-hook sees the credential-injected live request and can technically change authentication headers; the CLI does not provide in-process isolation or freeze header values. Its post-hook receives an isolated metadata snapshot with `http.NoBody` and a cloned TLS state, so a stalled hook cannot consume, retain, or mutate the live response stream. Credential-bearing MCP requests—default Bearer or custom token header—retain a 10-redirect limit and are never redirected away from their exact original origin.
 - `extension/platform` observes, wraps, or restricts both static commands and MCP-discovered dynamic commands. Plugin metadata/Install and each Startup hook have a two-second safety boundary; a timed-out fail-open plugin is skipped, while fail-closed stops the CLI, and late registration is ignored. Restrict plugins must be fail-closed; a hand-written plugin that declares `Restricts=true` with `FailurePolicy=FailOpen` fails startup instead of being silently skipped.
 
-Use `cmd.ExecuteWithVersion(version)` for an enterprise binary whose plugins declare `RequireCLI`; `cmd.Execute()` remains the compatible default entry point. A `dev` build deliberately cannot satisfy a version constraint and its compatibility error points to `ExecuteWithVersion`; this fail-closed check is not bypassed. Extensions are linked at build time—there is no runtime plugin download—and the SDK does not load CLI extension registries. See [all extension examples](./examples/README.md) and the [architecture contract](./docs/design/CLI-EXTENSION-ARCHITECTURE.md).
+Products maintained in this module can use `NewProductApp` with an explicit registry, business client and file client. Command definitions, shortcut bindings, identity and optional lifecycle hooks are supplied by the product; the official CLI keeps its existing defaults. Business request delivery can be replaced independently of file transfers; the supplied sender owns its HTTP security policy.
+
+Explicit product MCP request-hook failures stop dispatch and return structured errors. Result-hook failures retain the acquired backend receipt in the error's `meta.receipt`, preserve its LogID, set `retryable=false`, and run the execution shutdown hook without repeating the business request.
+
+Explicit product request senders preserve error-valued panic causes for safe `errors.Is` / `errors.As` matching, including cancellation and timeout recognition, without exposing panic details. MCP tool-call timeouts remain non-retryable and require checking the operation result before submitting again.
+
+Use `cmd.ExecuteWithVersion(version)` for an enterprise binary whose plugins declare `RequireCLI`; `cmd.Execute()` remains the compatible default entry point. Products built within this Go module explicitly bind their private App with `cmd.ExecuteWithAppFactory(version, private.NewApp)`, sharing signal handling and exit semantics. Each invocation gets its own context, version, arguments and App. Product-required diagnostics suppression is a process-level `MEEGLE_TELEMETRY=disabled` override applied before execution; it leaves saved official settings intact. A `dev` build deliberately cannot satisfy a version constraint and its compatibility error points to `ExecuteWithVersion`; this fail-closed check is not bypassed. Extensions are linked at build time—there is no runtime plugin download—and the SDK does not load CLI extension registries. See [all extension examples](./examples/README.md) and the [architecture contract](./docs/design/CLI-EXTENSION-ARCHITECTURE.md).
 
 An extension-enabled binary exposes non-secret diagnostics under `meegle extension doctor|credentials|transport|plugins|policy|discovery`. Credential and transport diagnostics distinguish `not-evaluated`, `active`, and `failed` instead of re-running providers during an offline diagnostic command. Restrict rules also govern these commands, so a readonly allow-list should include `extension/**` when operators need troubleshooting access.
 Policy denials honor explicit structured output modes and use the stable `CLIENT_COMMAND_DENIED` error code. Credential and Platform failures that happen before CLI App construction also honor explicit JSON/NDJSON output and expose `CLIENT_CREDENTIAL_RESOLUTION_FAILED` or `CLIENT_EXTENSION_INSTALL_FAILED` instead of plain text.
@@ -1093,6 +1123,15 @@ Every JSON-RPC response is bounded before decoding: `tools/list` uses an 8 MiB p
 New tools named `resource__method` appear as `meegle resource method` after refreshing the command directory with `--refresh`. Both segments are preserved exactly: each starts with an ASCII letter and may contain letters, digits, single underscores, or hyphens. Exactly one `__` separator is required. Existing built-in and metadata mappings remain compatible. Conflicting metadata, invalid definitions, reserved paths, and duplicate paths are isolated with diagnostics; case-only resource collisions are also rejected. Only tools in the selected directory are registered, and calls retain the complete original tool name. This naming support does not add an export operation by itself. Existing public CLI cache behavior is unchanged: an empty discovery response retains the last usable cache; command removal is applied when a successful non-empty directory replaces it.
 
 Dynamic discovery accepts nullable JSON Schema types such as `"type": ["string", "null"]` and exposes them as the underlying CLI/SDK parameter type. Unions containing multiple non-null types are isolated with the stable `unsupported_schema_union` diagnostic instead of silently removing unrelated tools.
+
+### Product customization boundaries
+
+Product-specific CLIs should implement their behavior in their own executable entry point and product assembly, reusing the existing assembly, Credential, Transport, and Platform extension mechanisms. Change shared code only when these mechanisms cannot satisfy a concrete requirement.
+
+- Shared entry-point packages, framework, runtime, public extensions, and the official CLI must remain independent of private product modules, credentials, commands, and default settings.
+- A PR that changes shared code must explain the capability gap, why product-local implementation and existing extensions are insufficient, why the shared change is necessary, and the affected products and compatibility evidence.
+- Any necessary shared capability must remain generic and explicitly enabled by the product, preserving the official CLI's default behavior. Avoid abstractions for hypothetical products.
+- Verify both public CLI compatibility and the private product's behavior. Changes to dependencies or distribution also require checking the public entry's dependency graph and the exported artifacts. Keep private product details out of public documentation and release notes.
 
 ## Failed-command diagnostics
 
@@ -1168,3 +1207,5 @@ When running, it calls Lark/Feishu Open Platform APIs. To use these APIs, you mu
 - [Feishu Open Platform App Service Provider Security Management Specifications](https://open.feishu.cn/document/uAjLw4CM/uMzNwEjLzcDMx4yM3ATM/management-practice/app-service-provider-security-management-specifications)
 - [Lark User Terms of Service](https://www.larksuite.com/user-terms-of-service)
 - [Lark Privacy Policy](https://www.larksuite.com/privacy-policy)
+
+

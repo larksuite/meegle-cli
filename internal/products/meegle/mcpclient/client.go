@@ -19,6 +19,7 @@ import (
 
 	meerrors "github.com/larksuite/meegle-cli/internal/products/meegle/errors"
 	"github.com/larksuite/meegle-cli/internal/products/meegle/types"
+	frameworkerrors "github.com/larksuite/meegle-cli/pkg/framework/errors"
 )
 
 const (
@@ -61,7 +62,9 @@ type Client struct {
 	refreshFunc func() error // called on 401 to refresh token
 	headers     http.Header
 	userAgent   string
+	sendRequest func(*http.Request) (*http.Response, error)
 	authHeader  string // custom header name for the token (empty = "Authorization: Bearer ...")
+	errorMapper func(error) *meerrors.MeegleError
 }
 
 func New(baseURL string, opts ...Option) *Client {
@@ -108,6 +111,7 @@ func (c *Client) doCall(ctx context.Context, method string, params any) (json.Ra
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
+	defer req.Body.Close()
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
 	for key, values := range c.headers {
@@ -147,24 +151,38 @@ func (c *Client) doCall(ctx context.Context, method string, params any) (json.Ra
 	if req.Header.Get("Authorization") != "" || (c.authHeader != "" && req.Header.Get(c.authHeader) != "") {
 		httpClient = withCredentialRedirectGuard(httpClient, snapshotOrigin(req.URL))
 	}
-	resp, err := httpClient.Do(req)
+	var resp *http.Response
+	if c.sendRequest != nil {
+		resp, err = callRequestSender(c.sendRequest, req)
+	} else {
+		resp, err = httpClient.Do(req)
+	}
 	if err != nil {
+		_, senderPanic := err.(*meerrors.MeegleError)
 		var redirectErr *crossOriginRedirectError
-		if errors.As(err, &redirectErr) {
+		if !senderPanic && errors.As(err, &redirectErr) {
 			return nil, fmt.Errorf("http request: %w", redirectErr)
 		}
-		if os.IsTimeout(err) || strings.Contains(err.Error(), "context deadline exceeded") {
+		if os.IsTimeout(err) || frameworkerrors.SafeIs(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded") {
 			if method == "tools/call" {
 				return nil, meerrors.NewServerError("SERVER_TIMEOUT",
 					"request timed out; the operation may have completed").
+					WithCause(err).
 					WithRetryable(false).
 					WithSuggestion("check the operation result before deciding whether to retry")
 			}
 			return nil, meerrors.NewServerError("SERVER_TIMEOUT",
 				"request timed out, please check your network connection and retry").
+				WithCause(err).
 				WithSuggestion("check your network or try again later")
 		}
+		if senderPanic {
+			return nil, err
+		}
 		return nil, fmt.Errorf("http request: %w", err)
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, fmt.Errorf("request sender returned an empty HTTP response")
 	}
 	defer resp.Body.Close()
 
@@ -194,6 +212,26 @@ func (c *Client) doCall(ctx context.Context, method string, params any) (json.Ra
 		return nil, serverErr
 	}
 	return rpcResp.Result, nil
+}
+
+func callRequestSender(sender func(*http.Request) (*http.Response, error), req *http.Request) (resp *http.Response, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			resp = nil
+			err = fmt.Errorf("request sender panicked")
+			if cause, ok := recovered.(error); ok {
+				err = meerrors.NewClientError("UNKNOWN", "http request: request sender panicked").WithCause(frameworkerrors.GuardCause(cause))
+			}
+		}
+	}()
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	resp, err = sender(req)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	return resp, frameworkerrors.GuardCause(err)
 }
 
 func decodeRPCResponse(reader io.Reader, maxBytes int64) (jsonRPCResponse, error) {
@@ -312,6 +350,16 @@ func (c *Client) ListTools(ctx context.Context) ([]types.ToolDefinition, error) 
 // It preserves ListTools schema diagnostics and limits, including the total
 // input size. Callers own envelope extraction and metadata policy.
 func DecodeToolDirectory(raw []byte) ([]types.ToolDefinition, error) {
+	return decodeToolList(raw, false)
+}
+
+// DecodeToolListWithOptionalMetadata keeps valid tools when their optional command
+// metadata cannot be decoded. Tool size, count and parameter validation stay strict.
+func DecodeToolListWithOptionalMetadata(raw json.RawMessage) ([]types.ToolDefinition, error) {
+	return decodeToolList(raw, true)
+}
+
+func decodeToolList(raw json.RawMessage, optionalMetadata bool) ([]types.ToolDefinition, error) {
 	if len(raw) > maxToolsListResponseBytes {
 		return nil, fmt.Errorf("response exceeds %d-byte limit", maxToolsListResponseBytes)
 	}
@@ -336,7 +384,7 @@ func DecodeToolDirectory(raw []byte) ([]types.ToolDefinition, error) {
 			})
 			continue
 		}
-		tool, parseErr := parseToolDefinition(rawTool)
+		tool, parseErr := parseToolDefinition(rawTool, optionalMetadata)
 		if parseErr != nil {
 			name, path := malformedToolIdentity(rawTool, index)
 			issueCode := "invalid_tool_definition"
@@ -360,11 +408,11 @@ func DecodeToolDirectory(raw []byte) ([]types.ToolDefinition, error) {
 	return tools, nil
 }
 
-func parseToolDefinition(raw json.RawMessage) (types.ToolDefinition, error) {
+func parseToolDefinition(raw json.RawMessage, optionalMetadata bool) (types.ToolDefinition, error) {
 	var wire struct {
-		Name        string              `json:"name"`
-		Description string              `json:"description"`
-		Metadata    *types.ToolMetadata `json:"metadata,omitempty"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Metadata    json.RawMessage `json:"metadata,omitempty"`
 		InputSchema *struct {
 			Type       json.RawMessage            `json:"type"`
 			Properties map[string]json.RawMessage `json:"properties"`
@@ -381,7 +429,16 @@ func parseToolDefinition(raw json.RawMessage) (types.ToolDefinition, error) {
 		return types.ToolDefinition{}, errors.New("tool name or description exceeds size limit")
 	}
 
-	tool := types.ToolDefinition{Name: wire.Name, Description: wire.Description, Metadata: wire.Metadata}
+	var metadata *types.ToolMetadata
+	if len(wire.Metadata) != 0 {
+		if err := json.Unmarshal(wire.Metadata, &metadata); err != nil {
+			if !optionalMetadata {
+				return types.ToolDefinition{}, err
+			}
+			metadata = nil
+		}
+	}
+	tool := types.ToolDefinition{Name: wire.Name, Description: wire.Description, Metadata: metadata}
 	if wire.InputSchema == nil {
 		return tool, nil
 	}
@@ -499,7 +556,24 @@ func malformedToolIdentity(raw json.RawMessage, index int) (string, string) {
 func (c *Client) CallTool(ctx context.Context, name string, params map[string]any) (*Response, error) {
 	raw, err := c.Call(ctx, "tools/call", map[string]any{"name": name, "arguments": params})
 	if err != nil {
-		return nil, err
+		return nil, c.mapToolError(err)
 	}
-	return unwrapResponse(raw)
+	response, err := unwrapResponse(raw)
+	return response, c.mapToolError(err)
+}
+
+func (c *Client) mapToolError(err error) (mapped error) {
+	if err == nil || c.errorMapper == nil {
+		return err
+	}
+	mapped = err
+	defer func() {
+		if recover() != nil {
+			mapped = meerrors.NewClientError("CLIENT_MISCONFIGURED", "tool error mapper failed").WithCause(frameworkerrors.GuardCause(err))
+		}
+	}()
+	if replacement := c.errorMapper(err); replacement != nil {
+		mapped = replacement
+	}
+	return mapped
 }

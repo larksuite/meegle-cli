@@ -17,9 +17,10 @@ import (
 )
 
 type MeegleConfig struct {
-	Host        string            `json:"host,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	AccessToken string            `json:"user_access_token,omitempty"`
+	Host           string            `json:"host,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	RoutingHeaders map[string]string `json:"routing_headers,omitempty"`
+	AccessToken    string            `json:"user_access_token,omitempty"`
 	// AccessTokenHeader overrides the HTTP header that carries the access
 	// token. Empty = default "Authorization: Bearer <token>". Non-empty sends
 	// the raw token in the named header with no prefix and suppresses
@@ -55,9 +56,22 @@ func ExpandEnvTemplate(raw string) (string, error) {
 }
 
 // ExpandEnv returns a copy of the config with all ${VAR} placeholders in
-// string fields (Host, AccessToken, Headers values) resolved against os env.
+// string fields and header values resolved against os env.
 // Fails fast on the first unresolved placeholder, reporting the field path.
 func (c MeegleConfig) ExpandEnv() (MeegleConfig, error) {
+	out, err := c.expandIdentityEnv()
+	if err != nil {
+		return MeegleConfig{}, err
+	}
+	out.RoutingHeaders, err = expandHeaderTemplates("routing_headers", c.RoutingHeaders)
+	if err != nil {
+		return MeegleConfig{}, err
+	}
+	return out, nil
+}
+
+// expandIdentityEnv leaves CLI routing settings for CLI identity resolution.
+func (c MeegleConfig) expandIdentityEnv() (MeegleConfig, error) {
 	out := c
 	if v, err := ExpandEnvTemplate(c.Host); err != nil {
 		return MeegleConfig{}, fmt.Errorf("config field host: %w", err)
@@ -79,17 +93,27 @@ func (c MeegleConfig) ExpandEnv() (MeegleConfig, error) {
 	} else {
 		out.UserAgent = v
 	}
-	if len(c.Headers) > 0 {
-		out.Headers = make(map[string]string, len(c.Headers))
-		for k, raw := range c.Headers {
-			v, err := ExpandEnvTemplate(raw)
-			if err != nil {
-				return MeegleConfig{}, fmt.Errorf("config field headers.%s: %w", k, err)
-			}
-			out.Headers[k] = v
-		}
+	var err error
+	out.Headers, err = expandHeaderTemplates("headers", c.Headers)
+	if err != nil {
+		return MeegleConfig{}, err
 	}
 	return out, nil
+}
+
+func expandHeaderTemplates(field string, headers map[string]string) (map[string]string, error) {
+	if len(headers) == 0 {
+		return headers, nil
+	}
+	expanded := make(map[string]string, len(headers))
+	for name, raw := range headers {
+		value, err := ExpandEnvTemplate(raw)
+		if err != nil {
+			return nil, fmt.Errorf("config field %s.%s: %w", field, name, err)
+		}
+		expanded[name] = value
+	}
+	return expanded, nil
 }
 
 type ProfileList struct {
@@ -170,6 +194,9 @@ func profileToMap(cfg MeegleConfig) map[string]any {
 	if len(cfg.Headers) > 0 {
 		m["headers"] = cfg.Headers
 	}
+	if len(cfg.RoutingHeaders) > 0 {
+		m["routing_headers"] = cfg.RoutingHeaders
+	}
 	if cfg.AccessToken != "" {
 		m["user_access_token"] = cfg.AccessToken
 	}
@@ -183,7 +210,7 @@ func profileToMap(cfg MeegleConfig) map[string]any {
 }
 
 // mapToProfile converts a raw map to MeegleConfig without resolving templates.
-func mapToProfile(m map[string]any) MeegleConfig {
+func mapToProfile(m map[string]any) (MeegleConfig, error) {
 	cfg := MeegleConfig{}
 	if v, ok := m["host"]; ok {
 		if s, ok := v.(string); ok {
@@ -201,6 +228,23 @@ func mapToProfile(m map[string]any) MeegleConfig {
 			}
 		}
 	}
+	if v, ok := m["routing_headers"]; ok && v != nil {
+		switch headers := v.(type) {
+		case map[string]string:
+			cfg.RoutingHeaders = headers
+		case map[string]any:
+			cfg.RoutingHeaders = make(map[string]string, len(headers))
+			for name, value := range headers {
+				raw, ok := value.(string)
+				if !ok {
+					return MeegleConfig{}, fmt.Errorf("config field routing_headers.%s must be a string", name)
+				}
+				cfg.RoutingHeaders[name] = raw
+			}
+		default:
+			return MeegleConfig{}, fmt.Errorf("config field routing_headers must be an object of string values")
+		}
+	}
 	if v, ok := m["user_access_token"]; ok {
 		if s, ok := v.(string); ok {
 			cfg.AccessToken = s
@@ -216,7 +260,7 @@ func mapToProfile(m map[string]any) MeegleConfig {
 			cfg.UserAgent = s
 		}
 	}
-	return cfg
+	return cfg, nil
 }
 
 func LoadProfileConfig(profile string) (MeegleConfig, error) {
@@ -231,7 +275,7 @@ func LoadProfileConfig(profile string) (MeegleConfig, error) {
 	if m == nil {
 		return MeegleConfig{}, nil
 	}
-	return mapToProfile(m), nil
+	return mapToProfile(m)
 }
 
 func SaveProfileConfig(profile string, cfg MeegleConfig) error {
@@ -257,6 +301,9 @@ func SaveProfileConfig(profile string, cfg MeegleConfig) error {
 	}
 	if len(cfg.Headers) == 0 {
 		delete(existing, "headers")
+	}
+	if len(cfg.RoutingHeaders) == 0 {
+		delete(existing, "routing_headers")
 	}
 	root.Profiles[profile] = existing
 	if root.Current == "" {

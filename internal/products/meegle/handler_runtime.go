@@ -98,8 +98,9 @@ func (runtime *handlerRuntime) Execute(ctx context.Context, state *pipeline.Pipe
 		return handlerExecutionError(err)
 	}
 	result := state.Result
+	preserve := result != nil && result.PreserveOnCancel
 	state.Result = nil
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !preserve {
 		return err
 	}
 	if result == nil {
@@ -118,7 +119,7 @@ func (runtime *handlerRuntime) Execute(ctx context.Context, state *pipeline.Pipe
 	if err := jsonvalue.Unmarshal(data, &snapshot); err != nil {
 		return meerrors.NewClientError("CLIENT_HANDLER_INVALID_RESULT", "command handler result is invalid")
 	}
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !preserve {
 		return err
 	}
 	state.Result = &snapshot

@@ -8,15 +8,22 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	credential "github.com/larksuite/meegle-cli/extension/credential"
 	"github.com/larksuite/meegle-cli/internal/products/meegle/auth"
+	meerrors "github.com/larksuite/meegle-cli/internal/products/meegle/errors"
+	"github.com/larksuite/meegle-cli/internal/products/meegle/httptransport"
 	frameworkerrors "github.com/larksuite/meegle-cli/pkg/framework/errors"
 )
 
 const credentialCallbackTimeout = 30 * time.Second
+const routingTargetMismatchCode = "CLIENT_ROUTING_TARGET_MISMATCH"
+
+func isRoutingTargetMismatch(err error) bool {
+	routeErr, ok := err.(*meerrors.MeegleError)
+	return ok && routeErr != nil && routeErr.Code == routingTargetMismatchCode
+}
 
 // cliConfigResolutionError identifies a built-in profile/config failure that
 // recovery commands may defer until a command actually needs credentials.
@@ -122,6 +129,8 @@ type ResolvedIdentity struct {
 	// CredentialTokenSource is a provider-supplied, non-secret source label
 	// used only by diagnostics (for example "oidc" or "workload-identity").
 	CredentialTokenSource string
+
+	routing httptransport.Routing
 }
 
 type cliIdentityContextKey struct{}
@@ -167,15 +176,27 @@ func CLIIdentityFromContext(ctx context.Context) (ResolvedIdentity, bool) {
 // to call ResolveIdentity directly and is therefore isolated from init-time
 // CLI registrations.
 func ResolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName string) (ResolvedIdentity, error) {
-	identity, err := resolveCLIIdentity(ctx, cfg, profileName, true)
+	return resolveCLICommandIdentity(ctx, cfg, profileName, true)
+}
+
+func resolveCLICommandIdentity(ctx context.Context, cfg MeegleConfig, profileName string, mcpRouting bool) (ResolvedIdentity, error) {
+	identity, err := resolveCLIIdentity(ctx, cfg, profileName, cliIdentityOptions{
+		refreshStoredToken: true,
+		mcpRouting:         mcpRouting,
+	})
 	if err == nil {
 		observeTelemetryIdentity(ctx, identity)
 	}
 	return identity, err
 }
 
+type cliIdentityOptions struct {
+	refreshStoredToken bool
+	mcpRouting         bool
+}
+
 // Detached maintenance uses the same provider chain but never refreshes a stored token.
-func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName string, refreshStoredToken bool) (ResolvedIdentity, error) {
+func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName string, options cliIdentityOptions) (ResolvedIdentity, error) {
 	if err := credential.Validate(); err != nil {
 		return ResolvedIdentity{}, err
 	}
@@ -184,7 +205,6 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 	selectedConfig := cfg
 	accountHost := ""
 	accountProvider := ""
-	var configLoadErr error
 	for _, registration := range registrations {
 		provider := registration.Provider
 		providerName := registration.Name
@@ -197,7 +217,10 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 		}
 		if account.ProfileName != "" {
 			accountProfile = account.ProfileName
-			selectedConfig, configLoadErr = LoadConfig(accountProfile)
+			selectedConfig, resolveErr = LoadConfig(accountProfile)
+			if resolveErr != nil {
+				return ResolvedIdentity{}, &cliConfigResolutionError{cause: resolveErr}
+			}
 		}
 		if account.Host != "" {
 			accountHost = sanitizeHost(account.Host)
@@ -206,20 +229,19 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 		break
 	}
 
-	var (
-		resolved   ResolvedIdentity
-		expanded   MeegleConfig
-		builtInErr error
-	)
-	if configLoadErr != nil {
-		builtInErr = configLoadErr
-	} else {
-		resolved, expanded, builtInErr = resolveIdentityWithoutStore(selectedConfig)
-	}
+	resolved, expanded, builtInErr := resolveIdentityWithoutStore(selectedConfig)
 	if accountHost != "" {
 		resolved.Host = accountHost
 	}
 	resolved.CredentialProvider = accountProvider
+
+	if options.mcpRouting && len(selectedConfig.RoutingHeaders) != 0 {
+		routing, err := resolveProfileRouting(selectedConfig, expanded, resolved.Host, builtInErr)
+		if err != nil {
+			return ResolvedIdentity{}, err
+		}
+		resolved.routing = routing
+	}
 
 	spec := credential.TokenSpec{Host: resolved.Host, ProfileName: accountProfile}
 	extensionTokenResolved := false
@@ -245,7 +267,7 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 		if token.Header == "" || http.CanonicalHeaderKey(token.Header) == "Authorization" {
 			resolved.AccessTokenHeader = ""
 		} else {
-			if !validHTTPHeaderName(token.Header) {
+			if !httptransport.ValidHeaderName(token.Header) {
 				return ResolvedIdentity{}, fmt.Errorf("credential provider %q returned an invalid token header", providerName)
 			}
 			resolved.AccessTokenHeader = token.Header
@@ -259,8 +281,11 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 	if builtInErr != nil && (!extensionTokenResolved || resolved.Host == "") {
 		return ResolvedIdentity{}, &cliConfigResolutionError{cause: builtInErr}
 	}
+	if err := resolved.routing.ValidateCredentialHeader(resolved.AccessTokenHeader); err != nil {
+		return ResolvedIdentity{}, &cliConfigResolutionError{cause: fmt.Errorf("config field routing_headers: %w", err)}
+	}
 	if !extensionTokenResolved && resolved.Token == "" {
-		if refreshStoredToken {
+		if options.refreshStoredToken {
 			resolved = attachStoredToken(resolved, accountProfile, expanded, auth.HTTPClient(ctx))
 		} else {
 			data, err := auth.LoadTokenSnapshot(ctx, auth.CreateTokenStore(accountProfile))
@@ -278,6 +303,35 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 	resolved.ProfileName = accountProfile
 
 	return resolved, nil
+}
+
+func resolveProfileRouting(config, expanded MeegleConfig, effectiveHost string, builtInErr error) (httptransport.Routing, error) {
+	headers, err := expandHeaderTemplates("routing_headers", config.RoutingHeaders)
+	if err != nil {
+		return httptransport.Routing{}, &cliConfigResolutionError{cause: err}
+	}
+	// An extension may replace broken credentials. Routing still needs
+	// the profile's own host and configured credential header.
+	if builtInErr != nil {
+		expanded.Host, err = ExpandEnvTemplate(config.Host)
+		if err != nil {
+			return httptransport.Routing{}, &cliConfigResolutionError{cause: fmt.Errorf("config field host: %w", err)}
+		}
+		expanded.AccessTokenHeader, err = ExpandEnvTemplate(config.AccessTokenHeader)
+		if err != nil {
+			return httptransport.Routing{}, &cliConfigResolutionError{cause: fmt.Errorf("config field access_token_header: %w", err)}
+		}
+	}
+	routing, err := httptransport.NewRouting(headers, []string{GetServerURL(expanded)}, expanded.AccessTokenHeader)
+	if err != nil {
+		return httptransport.Routing{}, &cliConfigResolutionError{cause: fmt.Errorf("config field routing_headers: %w", err)}
+	}
+	if effectiveHost != "" && !routing.Allows(GetServerURL(MeegleConfig{Host: effectiveHost})) {
+		return httptransport.Routing{}, meerrors.NewClientError(routingTargetMismatchCode,
+			"routing_headers requires the effective MCP host and port to match the profile").
+			WithSuggestion("Set the profile host to the intended endpoint or remove the conflicting host override.")
+	}
+	return routing, nil
 }
 
 func resolveExtensionAccount(ctx context.Context, providerName string, provider credential.Provider) (*credential.Account, error) {
@@ -385,21 +439,6 @@ func safeCredentialLabel(value, fallback string) string {
 	return value
 }
 
-func validHTTPHeaderName(value string) bool {
-	if value == "" {
-		return false
-	}
-	for index := 0; index < len(value); index++ {
-		character := value[index]
-		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
-			(character >= '0' && character <= '9') || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(character)) {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
 // ResolveIdentity consolidates config expansion, env override, host
 // sanitization and token lookup into a single call. It is the single source
 // of truth for identity state across startup (buildMcpClient) and per-command
@@ -410,10 +449,8 @@ func validHTTPHeaderName(value string) bool {
 //  2. Profile fields after ${VAR} expansion (host, user_access_token, headers)
 //  3. TokenStore for the given profile (token only, via `auth login`)
 //
-// Returns a non-nil error only when ExpandEnv fails — i.e. a ${VAR}
-// placeholder references an unset environment variable. A missing token is
-// not an error: callers inspect Source == SourceUnset to decide whether to
-// degrade silently (startup) or surface a user-facing error (per-command).
+// Returns an error when an identity field references an unset environment
+// variable. Callers handle a missing token through Source == SourceUnset.
 func ResolveIdentity(cfg MeegleConfig, profileName string) (ResolvedIdentity, error) {
 	resolved, expanded, err := resolveIdentityWithoutStore(cfg)
 	if err != nil {
@@ -427,7 +464,7 @@ func ResolveIdentity(cfg MeegleConfig, profileName string) (ResolvedIdentity, er
 }
 
 func resolveIdentityWithoutStore(cfg MeegleConfig) (ResolvedIdentity, MeegleConfig, error) {
-	expanded, err := cfg.ExpandEnv()
+	expanded, err := cfg.expandIdentityEnv()
 	if err != nil {
 		return ResolvedIdentity{}, MeegleConfig{}, err
 	}
