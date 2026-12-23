@@ -269,16 +269,17 @@ func TestTelemetryIdentityBindingTracksProvenanceNotToken(t *testing.T) {
 	}
 }
 
-func TestTelemetryMaintenanceDoesNotRefreshStoredToken(t *testing.T) {
+func TestTelemetryMaintenanceSkipsExpiredStoredToken(t *testing.T) {
 	setupTestDir(t)
 	t.Setenv(telemetryControlEnv, "")
 	t.Setenv(telemetryProfileEnv, "stored")
 	t.Setenv(telemetryRouteEnv, "")
+	t.Setenv(telemetryRecordEnv, "")
 	var requests atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.URL.Path != telemetryevent.PolicyPath || r.Header.Get("Authorization") != "Bearer expired-token" {
-			t.Error("maintenance attempted a refresh or changed stored authentication")
+		if r.Method != http.MethodGet || r.URL.Path != telemetryevent.PolicyPath || r.Header.Get("Authorization") != "Bearer renewed-token" {
+			t.Error("expected a policy request with the renewed token")
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"policy": telemetryevent.DefaultPolicy(), "policy_from_valid_tcc": true}})
 	}))
@@ -287,15 +288,39 @@ func TestTelemetryMaintenanceDoesNotRefreshStoredToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := auth.CreateTokenStore("stored")
-	want := &auth.TokenData{AccessToken: "expired-token", RefreshToken: "refresh-token", ExpiresAt: time.Now().Add(-time.Hour).Unix(), ClientID: "test-client"}
-	if err := store.Save(want); err != nil {
+	expired := &auth.TokenData{
+		AccessToken: "expired-token", RefreshToken: "refresh-token", ClientID: "test-client",
+		ExpiresAt: time.Now().Add(-time.Hour).UnixMilli(),
+	}
+	if err := store.Save(expired); err != nil {
 		t.Fatal(err)
 	}
 	if err := runTelemetryMaintenanceWithHTTPClient(context.Background(), server.Client()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Load()
-	if err != nil || got == nil || *got != *want || requests.Load() != 1 {
-		t.Fatalf("stored token changed or policy was not fetched: requests=%d err=%v", requests.Load(), err)
+	if err != nil || got == nil || *got != *expired || requests.Load() != 0 {
+		t.Fatalf("expired token was changed or sent: requests=%d err=%v", requests.Load(), err)
+	}
+	policies := telemetryevent.NewPolicyStore(telemetryPolicyRoot(server.URL))
+	if policies.RefreshDue(time.Now()) {
+		t.Fatal("expired token did not activate policy refresh cooldown")
+	}
+
+	renewed := *expired
+	renewed.AccessToken = "renewed-token"
+	renewed.ExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+	if err := store.Save(&renewed); err != nil {
+		t.Fatal(err)
+	}
+	if err := policies.RecordRefreshFailure(time.Now().Add(-telemetryevent.PolicyRetryInterval)); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTelemetryMaintenanceWithHTTPClient(context.Background(), server.Client()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := policies.Load()
+	if err != nil || !state.PolicyFromValidTCC || requests.Load() != 1 {
+		t.Fatalf("policy refresh did not resume: requests=%d err=%v", requests.Load(), err)
 	}
 }
