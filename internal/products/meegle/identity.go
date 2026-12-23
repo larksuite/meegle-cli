@@ -295,7 +295,8 @@ func resolveCLIIdentity(ctx context.Context, cfg MeegleConfig, profileName strin
 			if err := ctx.Err(); err != nil {
 				return ResolvedIdentity{}, err
 			}
-			if data != nil && data.AccessToken != "" {
+			if data != nil && data.AccessToken != "" &&
+				(data.ExpiresAt <= 0 || time.Now().UnixMilli() < data.ExpiresAt) {
 				resolved.Token, resolved.Source = data.AccessToken, SourceStore
 			}
 		}

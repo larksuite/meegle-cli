@@ -8,6 +8,12 @@ versioned section on each npm release.
 
 ## [Unreleased]
 
+## [v1.0.30] - 2026-12-23
+
+### Fixed
+
+- Skip background diagnostics policy and upload requests when the locally stored sign-in token has expired. Requests resume when the CLI has a renewed token and the next maintenance run is due.
+
 ## [v1.0.29] - 2026-12-21
 
 ### Added
