@@ -8,6 +8,10 @@ versioned section on each npm release.
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving a sign-in on macOS no longer waits forever when the keychain is missing or locked. It gives up after 30 seconds and uses the encrypted file store.
+
 ## [v1.0.30] - 2026-12-23
 
 ### Fixed

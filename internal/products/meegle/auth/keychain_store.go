@@ -5,11 +5,12 @@ package auth
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const serviceName = "meegle-cli"
@@ -22,6 +23,12 @@ var credentialCommandContext = exec.CommandContext
 // (nil, nil); other exit codes (sandboxed environment, locked keychain, etc.)
 // are returned as real errors so FallbackStore can switch to the file store.
 const errSecItemNotFound = 44
+
+// maxSecurityCommandLen is the longest line, with its line break, that
+// `security -i` reads as one command: its 4096-byte buffer holds a final NUL.
+const maxSecurityCommandLen = 4095
+
+var keychainTimeout = 30 * time.Second
 
 type KeychainStore struct{ account string }
 
@@ -56,23 +63,54 @@ func (s *KeychainStore) Save(data *TokenData) error {
 	if err != nil {
 		return err
 	}
-	// Use -X with hex-encoded data passed as command arguments (not via -i
-	// interactive mode) to avoid command injection through the account name.
-	// -U updates an existing item atomically, so do not delete it first: a
-	// concurrent reader must never observe a temporary "no credentials" gap.
-	hexData := hex.EncodeToString(b)
-	cmd := exec.Command("security",
-		"add-generic-password",
-		"-s", serviceName,
-		"-a", s.account,
-		"-X", hexData,
-		"-U",
-	)
-	return cmd.Run()
+	command, err := addPasswordCommand(s.account, string(b))
+	if err != nil {
+		// The caller falls back to the file store. Drop any older item, or the
+		// next Load would find it here first and return outdated credentials.
+		_ = s.Clear()
+		return err
+	}
+	// `security` waits on a dialog, without a time limit, when the keychain is
+	// missing or locked. Give up so FallbackStore can use the file store.
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	cmd := credentialCommandContext(ctx, "security", "-i")
+	cmd.Stdin = strings.NewReader(command)
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("save to keychain: %w", ctx.Err())
+		}
+		return err
+	}
+	return nil
+}
+
+// addPasswordCommand builds the one-line `security -i` command that stores
+// secret. -U updates an existing item atomically, so do not delete it first: a
+// concurrent reader must never observe a temporary "no credentials" gap.
+//
+// `security -i` splits its input into lines, and a line over its buffer size
+// into several commands, so anything that would not stay one command is refused.
+func addPasswordCommand(account, secret string) (string, error) {
+	command := fmt.Sprintf("add-generic-password -s %s -a %s -w %s -U\n",
+		quoteSecurityArg(serviceName), quoteSecurityArg(account), quoteSecurityArg(secret))
+	if strings.ContainsAny(account+secret, "\n\r\x00") {
+		return "", errors.New("save to keychain: line breaks are not supported")
+	}
+	if len(command) > maxSecurityCommandLen {
+		return "", errors.New("save to keychain: credentials are too long")
+	}
+	return command, nil
+}
+
+func quoteSecurityArg(value string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
 }
 
 func (s *KeychainStore) Clear() error {
-	_ = exec.Command("security", "delete-generic-password", "-s", serviceName, "-a", s.account).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	_ = credentialCommandContext(ctx, "security", "delete-generic-password", "-s", serviceName, "-a", s.account).Run()
 	return nil
 }
 
