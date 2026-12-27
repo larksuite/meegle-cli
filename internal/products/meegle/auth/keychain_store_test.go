@@ -4,10 +4,15 @@
 package auth
 
 import (
+	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 // TestDefaultTokenStoreFactory_ReturnsFallbackStore guards the regression
@@ -67,5 +72,92 @@ func TestIsSecretToolLookupNotFound_NonEmptyStderrIsRealError(t *testing.T) {
 func TestIsSecretToolLookupNotFound_NonExitErrorIsRealError(t *testing.T) {
 	if isSecretToolLookupNotFound(nil, errors.New("exec: not started")) {
 		t.Errorf("non-ExitError must not be classified as not-found")
+	}
+}
+
+// fakeSecurity replaces the `security` binary with a shell script and returns
+// the file that receives the arguments and the input of every call.
+func fakeSecurity(t *testing.T, script string) string {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh not available on %s: %v", runtime.GOOS, err)
+	}
+	log := filepath.Join(t.TempDir(), "calls")
+	original := credentialCommandContext
+	t.Cleanup(func() { credentialCommandContext = original })
+	credentialCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		full := append([]string{"-c", script, name}, args...)
+		cmd := exec.CommandContext(ctx, "sh", full...)
+		cmd.Env = append(os.Environ(), "CALLS="+log)
+		return cmd
+	}
+	return log
+}
+
+func TestKeychainStoreSave_SendsCommandThroughStdin(t *testing.T) {
+	log := fakeSecurity(t, `printf 'args: %s\n' "$*" >"$CALLS"; cat >>"$CALLS"`)
+	if err := NewKeychainStore(`team "a"\b`).Save(&TokenData{AccessToken: "secret-token"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "args: -i\n" +
+		`add-generic-password -s "meegle-cli" -a "team \"a\"\\b" -w "{\"access_token\":\"secret-token\"}" -U` + "\n"
+	if string(got) != want {
+		t.Errorf("security call:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestKeychainStoreSave_TimesOutIntoFallback(t *testing.T) {
+	fakeSecurity(t, `exec sleep 30`)
+	originalTimeout := keychainTimeout
+	keychainTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { keychainTimeout = originalTimeout })
+
+	fallback := &fakeStore{}
+	start := time.Now()
+	if err := NewFallbackStore(NewKeychainStore("default"), fallback).Save(&TokenData{AccessToken: "a"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("Save took %v, want it to stop at the timeout", elapsed)
+	}
+	if fallback.saved == nil || fallback.saved.AccessToken != "a" {
+		t.Errorf("fallback data = %+v, want the saved credentials", fallback.saved)
+	}
+}
+
+func TestKeychainStoreSave_TooLongDropsOlderItem(t *testing.T) {
+	log := fakeSecurity(t, `printf '%s\n' "$*" >>"$CALLS"`)
+	if err := NewKeychainStore("default").Save(&TokenData{AccessToken: strings.Repeat("x", maxSecurityCommandLen)}); err == nil {
+		t.Fatal("Save succeeded, want an error so the file store is used")
+	}
+	got, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "delete-generic-password -s meegle-cli -a default\n"; string(got) != want {
+		t.Errorf("security calls:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestAddPasswordCommand_RefusesInputThatIsNotOneCommand(t *testing.T) {
+	for name, tc := range map[string]struct{ account, secret string }{
+		"line break in account": {"a\nhelp", "{}"},
+		"NUL in account":        {"a\x00b", "{}"},
+		"too long":              {"default", strings.Repeat("x", maxSecurityCommandLen)},
+	} {
+		if command, err := addPasswordCommand(tc.account, tc.secret); err == nil {
+			t.Errorf("%s: got %d byte command, want an error", name, len(command))
+		}
+	}
+	overhead, err := addPasswordCommand("default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addPasswordCommand("default", strings.Repeat("x", maxSecurityCommandLen-len(overhead))); err != nil {
+		t.Errorf("command of exactly the maximum length: %v", err)
 	}
 }
