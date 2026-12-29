@@ -890,7 +890,7 @@ func TestResolveTools_FreshCacheSkipsDiscovery(t *testing.T) {
 	lister := &successLister{tools: []types.ToolDefinition{{Name: "fresh_tool"}}}
 	setup := NewDynamicRegistrySetup(lister, cache)
 
-	tools, err := setup.resolveTools(context.Background())
+	tools, _, err := setup.resolveToolsState(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -914,7 +914,7 @@ func TestResolveTools_StaleCacheRefreshesFromServer(t *testing.T) {
 	// the same instance so the freshly written entry will also report Stale.
 	setup := NewDynamicRegistrySetup(lister, cache)
 
-	tools, err := setup.resolveTools(context.Background())
+	tools, _, err := setup.resolveToolsState(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -941,7 +941,7 @@ func TestResolveTools_StaleCacheFallsBackOnDiscoveryError(t *testing.T) {
 	lister := &errorLister{err: stderrors.New("network unreachable")}
 	setup := NewDynamicRegistrySetup(lister, cache)
 
-	tools, err := setup.resolveTools(context.Background())
+	tools, _, err := setup.resolveToolsState(context.Background())
 	if err != nil {
 		t.Fatalf("expected stale fallback, got error: %v", err)
 	}
@@ -963,7 +963,7 @@ func TestResolveTools_ForceRefreshBypassesFreshCache(t *testing.T) {
 	lister := &successLister{tools: []types.ToolDefinition{{Name: "fresh_tool"}}}
 	setup := NewDynamicRegistrySetup(lister, cache, WithForceRefresh(true))
 
-	tools, err := setup.resolveTools(context.Background())
+	tools, _, err := setup.resolveToolsState(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

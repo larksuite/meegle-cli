@@ -8,6 +8,14 @@ versioned section on each npm release.
 
 ## [Unreleased]
 
+## [v1.0.31] - 2026-12-29
+
+### Fixed
+
+- List registered shortcuts in `meegle inspect` and show their positional arguments and flags. Sort the command directory by name.
+- Use the same visibility rules for `meegle inspect` and command help. Commands hidden by extension policies are omitted from the directory and return `command not found` on direct lookup.
+- Honor `--refresh` in `meegle inspect` to refresh the command directory.
+
 ## [v1.0.30] - 2026-12-23
 
 ### Fixed

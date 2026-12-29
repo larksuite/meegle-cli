@@ -159,12 +159,6 @@ func newMeegleLocalCommandTree() *registry.CommandTree {
 	}
 }
 
-// localMappedCommands derives inspect metadata from the same registry tree
-// used by routing so local command help and inspect output cannot drift.
-func localMappedCommands() []types.MappedCommand {
-	return LocalMappedCommands()
-}
-
 // LocalMappedCommands returns inspect metadata for the shared local registry.
 func LocalMappedCommands() []types.MappedCommand {
 	tree := newMeegleLocalCommandTree()
@@ -181,30 +175,49 @@ func appendLocalMappedCommands(commands *[]types.MappedCommand, parentPath []str
 	}
 	path := append(append([]string(nil), parentPath...), node.Name)
 	if node.IsExecutable() && len(path) >= 2 {
-		parameters := make([]types.ToolParameter, 0, len(node.Flags))
-		for _, flag := range node.Flags {
-			parameter := types.ToolParameter{
-				Name:        flag.Name,
-				Type:        inspectParameterType(flag.Type),
-				Description: flag.Description,
-				Required:    flag.Required,
-			}
-			if parameter.Type == "array" {
-				parameter.Items = &types.ParameterItems{Type: inspectParameterItemType(flag.Type)}
-			}
-			parameters = append(parameters, parameter)
-		}
-		*commands = append(*commands, types.MappedCommand{
-			Resource:    path[0],
-			Method:      strings.Join(path[1:], " "),
-			ToolName:    node.HandlerRef,
-			Description: node.Help.Brief,
-			Parameters:  parameters,
-		})
+		*commands = append(*commands, inspectMappedCommand(path, node, nil))
 	}
 	for _, child := range node.Children {
 		appendLocalMappedCommands(commands, path, child)
 	}
+}
+
+func inspectMappedCommand(path []string, node *registry.CommandNode, mcpCommand *types.MappedCommand) types.MappedCommand {
+	command := types.MappedCommand{
+		Resource:    path[0],
+		Method:      strings.Join(path[1:], " "),
+		ToolName:    node.HandlerRef,
+		Description: node.Help.Brief,
+		Parameters:  make([]types.ToolParameter, 0, len(node.Flags)),
+	}
+	var schema map[string]types.ToolParameter
+	if mcpCommand != nil {
+		command.Description = mcpCommand.Description
+		command.HasFields = mcpCommand.HasFields
+		schema = make(map[string]types.ToolParameter, len(mcpCommand.Parameters))
+		for _, param := range mcpCommand.Parameters {
+			schema[toFlagName(param.Name)] = param
+		}
+	}
+	for _, flag := range node.Flags {
+		if flag.Hidden {
+			continue
+		}
+		parameter := types.ToolParameter{
+			Name:        flag.Name,
+			Type:        inspectParameterType(flag.Type),
+			Description: flag.Description,
+			Required:    flag.Required,
+		}
+		if parameter.Type == "array" {
+			parameter.Items = &types.ParameterItems{Type: inspectParameterItemType(flag.Type)}
+		}
+		if original, ok := schema[flag.Name]; ok {
+			parameter.Type, parameter.Items = original.Type, original.Items
+		}
+		command.Parameters = append(command.Parameters, parameter)
+	}
+	return command
 }
 
 func inspectParameterType(flagType string) string {

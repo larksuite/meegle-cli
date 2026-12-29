@@ -95,7 +95,7 @@ func newCLIAppContext(ctx context.Context, cliVersion string) (*cliapp.App, erro
 	return productmeegle.NewCLIAppContext(ctx, cliVersion, &productmeegle.StaticCommands{
 		Auth:       commands.NewAuthCmd(),
 		Config:     commands.NewConfigCmd(),
-		Inspect:    commands.NewInspectCmdWithResolver(productmeegle.ResolveMappedCommands),
+		Inspect:    commands.NewInspectCmdWithCommands,
 		Completion: commands.NewCompletionCmd(),
 		URL:        commands.NewURLCmd(),
 		Telemetry:  commands.NewTelemetryCmd(),
