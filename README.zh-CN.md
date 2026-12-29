@@ -361,7 +361,7 @@ Handoff Suggestions 偏好存储在服务端统一用户偏好服务中，不接
 | 命令 | 说明 |
 |------|------|
 | `version` | 输出 CLI 版本号（`meegle --version` 是别名） |
-| `inspect [command]` | 查看命令参数详情 |
+| `inspect [command]` | 列出可用业务命令或查看命令参数 |
 | `completion bash\|zsh\|fish` | 生成 Shell 补全脚本 |
 | `completion install` | 自动安装 Shell 补全 |
 
@@ -865,15 +865,18 @@ meegle workitem create --project-key PROJ --work-item-type story \
 
 ### 命令内省
 
-用 `inspect` 查看任意命令的完整参数信息：
+用 `inspect` 浏览所选 profile 的可用业务命令，查看命令的选项和位置参数。
 
 ```bash
-# 列出所有命令
+# 列出可用业务命令
 meegle inspect
 
 # 查看特定命令的参数详情
 meegle inspect workitem.create
+meegle inspect attachment +upload
 ```
+
+运行 `meegle inspect --help` 查看 `inspect` 的用法。该帮助支持离线查看。
 
 ### 程序化命令字符串
 

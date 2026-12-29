@@ -157,13 +157,15 @@ func TestTelemetryResolvedIdentityControlsQueueAndHTTPDelivery(t *testing.T) {
 	var staticCommands *StaticCommands
 	if mode == "deferred" {
 		os.Args[3] = "inspect"
-		staticCommands = &StaticCommands{Inspect: &cobra.Command{Use: "inspect", RunE: func(cmd *cobra.Command, _ []string) error {
-			_, err := ResolveCLIIdentity(cmd.Context(), MeegleConfig{}, "original")
-			if err != nil {
-				return err
-			}
-			return context.DeadlineExceeded
-		}}}
+		staticCommands = &StaticCommands{Inspect: func(func(context.Context) ([]InspectCommand, error)) *cobra.Command {
+			return &cobra.Command{Use: "inspect", RunE: func(cmd *cobra.Command, _ []string) error {
+				_, err := ResolveCLIIdentity(cmd.Context(), MeegleConfig{}, "original")
+				if err != nil {
+					return err
+				}
+				return context.DeadlineExceeded
+			}}
+		}}
 	}
 	spawnTelemetryMaintenanceProcess = func(profile, key string, _ *telemetryRecord) error {
 		t.Setenv(telemetryProfileEnv, profile)

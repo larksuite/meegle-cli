@@ -452,20 +452,13 @@ func sanitizeHelpText(value string) string {
 	return strings.Join(strings.Fields(value), " ")
 }
 
-// resolveTools fetches the tool list with these rules:
+// resolveToolsState fetches the tool list with these rules:
 //  1. Fresh cache (within TTL) → return immediately, skip discovery.
 //  2. Stale cache or --refresh → try discovery; on success overwrite cache.
 //  3. Discovery fails with non-auth error and stale cache exists → fall back
 //     to stale tools so offline users keep their last-known command set.
 //  4. Discovery fails with 401 → existing graceful-degradation path.
 //  5. No client and no usable cache → (nil, nil) for not-logged-in CLI.
-func (s *DynamicRegistrySetup) resolveTools(ctx context.Context) ([]types.ToolDefinition, error) {
-	s.rebuildMu.Lock()
-	defer s.rebuildMu.Unlock()
-	tools, _, err := s.resolveToolsState(ctx)
-	return tools, err
-}
-
 func (s *DynamicRegistrySetup) resolveToolsState(ctx context.Context) ([]types.ToolDefinition, bool, error) {
 	// 1. Read cache; remember stale entry as fallback for offline use.
 	var staleTools []types.ToolDefinition

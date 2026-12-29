@@ -211,11 +211,17 @@ func lifecycleCommandError(runErr error) error {
 	return runErr
 }
 
+// InspectCommand pairs the parameter view with the command's positional arguments.
+type InspectCommand struct {
+	types.MappedCommand
+	Args []registry.ArgDef
+}
+
 // StaticCommands allows external callers (cmd/meegle) to inject static subcommands, avoiding circular imports.
 type StaticCommands struct {
 	Auth       *cobra.Command
 	Config     *cobra.Command
-	Inspect    *cobra.Command
+	Inspect    func(func(context.Context) ([]InspectCommand, error)) *cobra.Command
 	Completion *cobra.Command
 	URL        *cobra.Command
 	Telemetry  *cobra.Command
@@ -270,24 +276,10 @@ func NewCLIAppContext(ctx context.Context, version string, staticCmds *StaticCom
 		cache = connection.toolCache(effectiveProfile)
 	}
 
-	// 4. Create DynamicRegistrySetup (client may be nil; avoid the typed nil interface pitfall)
-	var lister discovery.ToolLister
-	if client != nil {
-		lister = client
-	}
 	// Pre-scan argv: cobra hasn't parsed yet but resolveTools needs to know
 	// whether to bypass the cache before the command tree is built.
 	forceRefresh := hasRefreshFlag(os.Args[1:])
-	dynamicSetup := NewDynamicRegistrySetup(
-		lister, cache,
-		WithGlobalFlags(MeegleGlobalFlags),
-		WithTokenManager(ident.TokenManager),
-		WithActiveToken(ident.Token),
-		WithIdentitySource(ident.Source),
-		WithForceRefresh(forceRefresh),
-		WithDiscoveryFailureDegradation(true),
-		WithBootstrapError(bootstrapErr),
-	)
+	dynamicSetup := newCLIRegistrySetup(connection, cache, forceRefresh, bootstrapErr)
 	registrySetup := registry.NewCompositeSetup(dynamicSetup, NewMeegleLocalSetup())
 
 	// 5. Placeholder executor (the product pipeline owns runtime execution; this is just a fallback)
@@ -314,6 +306,11 @@ func NewCLIAppContext(ctx context.Context, version string, staticCmds *StaticCom
 			return ctx
 		}),
 		cliapp.WithRootCommandCustomizer(func(root *cobra.Command, meta cliapp.RootCommandMetadata) {
+			if staticCmds != nil && staticCmds.Inspect != nil {
+				root.AddCommand(staticCmds.Inspect(func(ctx context.Context) ([]InspectCommand, error) {
+					return resolveInspectCommands(ctx, forceRefresh, plugins)
+				}))
+			}
 			customize(root, meta)
 			plugins.Apply(root)
 		}),
@@ -335,8 +332,24 @@ func extensionStartupError(code, message string, cause error) error {
 	return meerrors.NewClientError(code, message).WithCause(cause)
 }
 
-// ResolveMappedCommands resolves mapped commands under the current configuration (used by the inspect command).
-func ResolveMappedCommands(ctx context.Context) ([]types.MappedCommand, error) {
+func newCLIRegistrySetup(connection cliConnection, cache *ToolCache, forceRefresh bool, bootstrapErr error) *DynamicRegistrySetup {
+	var lister discovery.ToolLister
+	if connection.mcpClient != nil {
+		lister = connection.mcpClient
+	}
+	ident := connection.identity
+	return NewDynamicRegistrySetup(lister, cache,
+		WithGlobalFlags(MeegleGlobalFlags),
+		WithTokenManager(ident.TokenManager),
+		WithActiveToken(ident.Token),
+		WithIdentitySource(ident.Source),
+		WithForceRefresh(forceRefresh),
+		WithDiscoveryFailureDegradation(true),
+		WithBootstrapError(bootstrapErr),
+	)
+}
+
+func resolveInspectCommands(ctx context.Context, forceRefresh bool, plugins *platformruntime.Runtime) ([]InspectCommand, error) {
 	profileName, hasProfile := cliProfileFromContext(ctx)
 	if !hasProfile {
 		profileName, _ = GetCurrentProfileName()
@@ -356,20 +369,50 @@ func ResolveMappedCommands(ctx context.Context) ([]types.MappedCommand, error) {
 		}
 	}
 
-	ident := connection.identity
 	cache := connection.toolCache(connection.profile(profileName))
-	var lister discovery.ToolLister
-	if connection.mcpClient != nil {
-		lister = connection.mcpClient
+	setup := newCLIRegistrySetup(connection, cache, forceRefresh, nil)
+	manager := registry.NewManager(registry.NewCompositeSetup(setup, NewMeegleLocalSetup()))
+	if err := manager.Init(ctx); err != nil {
+		return nil, err
 	}
-	setup := NewDynamicRegistrySetup(lister, cache,
-		WithTokenManager(ident.TokenManager),
-		WithActiveToken(ident.Token),
-		WithIdentitySource(ident.Source),
-	)
-	tools, _ := setup.resolveTools(ctx)
-	commands, _ := mapAndSanitizeTools(tools, MeegleGlobalFlags)
-	return append(commands, localMappedCommands()...), nil
+	commandRouter, err := router.NewCommandRouter(manager, "meegle")
+	if err != nil {
+		return nil, err
+	}
+	root := commandRouter.RootCommand()
+	// Apply the same visibility rules used by business command help.
+	annotateStaticCommands(root)
+	plugins.Apply(root)
+	return inspectRegistryCommands(manager.Registry(), root, setup.MappedCommands()), nil
+}
+
+func inspectRegistryCommands(reg *registry.Registry, root *cobra.Command, mapped []types.MappedCommand) []InspectCommand {
+	byPath := make(map[string]*types.MappedCommand, len(mapped))
+	for i := range mapped {
+		command := &mapped[i]
+		byPath[command.Resource+" "+command.Method] = command
+	}
+	var commands []InspectCommand
+	var walk func(*cobra.Command)
+	walk = func(parent *cobra.Command) {
+		for _, child := range parent.Commands() {
+			if child.Hidden {
+				continue
+			}
+			node := reg.GetByPath(child.Annotations["command_path"])
+			if node.IsExecutable() {
+				var mcpCommand *types.MappedCommand
+				if node.Meta.Source == "mcp" {
+					mcpCommand = byPath[node.FullPathString()]
+				}
+				command := inspectMappedCommand(node.FullPath(), node, mcpCommand)
+				commands = append(commands, InspectCommand{MappedCommand: command, Args: node.Args})
+			}
+			walk(child)
+		}
+	}
+	walk(root)
+	return commands
 }
 
 // rootCustomizer sets the root command description and adds static subcommands.
@@ -410,9 +453,6 @@ Typical Workflows:
 			}
 			if staticCmds.Config != nil {
 				root.AddCommand(staticCmds.Config)
-			}
-			if staticCmds.Inspect != nil {
-				root.AddCommand(staticCmds.Inspect)
 			}
 			if staticCmds.Completion != nil {
 				root.AddCommand(staticCmds.Completion)

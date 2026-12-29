@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/larksuite/meegle-cli/internal/products/meegle"
 	"github.com/larksuite/meegle-cli/internal/products/meegle/types"
 )
 
@@ -32,25 +33,40 @@ func NewInspectCmdWithProvider(provider InspectCommandProvider) *cobra.Command {
 
 // NewInspectCmdWithResolver reports configuration errors during command lookup.
 func NewInspectCmdWithResolver(resolve func(context.Context) ([]types.MappedCommand, error)) *cobra.Command {
+	return NewInspectCmdWithCommands(func(ctx context.Context) ([]meegle.InspectCommand, error) {
+		mapped, err := resolve(ctx)
+		if err != nil {
+			return nil, err
+		}
+		commands := make([]meegle.InspectCommand, 0, len(mapped))
+		for _, command := range mapped {
+			commands = append(commands, meegle.InspectCommand{MappedCommand: command})
+		}
+		return commands, nil
+	})
+}
+
+// NewInspectCmdWithCommands resolves registered command definitions on execution.
+func NewInspectCmdWithCommands(resolve func(context.Context) ([]meegle.InspectCommand, error)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "inspect [command]",
 		Short: "Show parameter details for a command (e.g. inspect workitem.create)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			mappedCommands, err := resolve(cmd.Context())
+			commands, err := resolve(cmd.Context())
 			if err != nil {
 				return err
 			}
 			if len(args) == 0 {
-				return inspectListAll(mappedCommands)
+				return inspectListAll(commands)
 			}
-			return inspectSingle(mappedCommands, strings.Join(args, " "))
+			return inspectSingle(commands, strings.Join(args, " "))
 		},
 	}
 }
 
 // inspectListAll lists all registered commands grouped by resource.
-func inspectListAll(mappedCommands []types.MappedCommand) error {
-	if len(mappedCommands) == 0 {
+func inspectListAll(commands []meegle.InspectCommand) error {
+	if len(commands) == 0 {
 		fmt.Println("No commands available (not connected to server or cache is empty)")
 		return nil
 	}
@@ -58,7 +74,7 @@ func inspectListAll(mappedCommands []types.MappedCommand) error {
 	// Collect resources in order of first appearance
 	var order []string
 	groups := make(map[string][]int)
-	for i, c := range mappedCommands {
+	for i, c := range commands {
 		if _, exists := groups[c.Resource]; !exists {
 			order = append(order, c.Resource)
 		}
@@ -67,7 +83,7 @@ func inspectListAll(mappedCommands []types.MappedCommand) error {
 
 	// Compute max method name width for alignment
 	maxWidth := 0
-	for _, c := range mappedCommands {
+	for _, c := range commands {
 		if len(c.Method) > maxWidth {
 			maxWidth = len(c.Method)
 		}
@@ -79,7 +95,7 @@ func inspectListAll(mappedCommands []types.MappedCommand) error {
 		}
 		fmt.Println(resource)
 		for _, idx := range groups[resource] {
-			c := mappedCommands[idx]
+			c := commands[idx]
 			fmt.Printf("  %-*s  %s\n", maxWidth, c.Method, c.Description)
 		}
 	}
@@ -87,19 +103,13 @@ func inspectListAll(mappedCommands []types.MappedCommand) error {
 }
 
 // inspectSingle shows detailed parameter info for a single command.
-func inspectSingle(mappedCommands []types.MappedCommand, name string) error {
-	var resource, method string
-	if strings.Contains(name, ".") {
-		parts := strings.SplitN(name, ".", 2)
-		resource, method = parts[0], parts[1]
-	} else if strings.Contains(name, " ") {
-		parts := strings.SplitN(name, " ", 2)
-		resource, method = parts[0], parts[1]
-	} else {
-		return fmt.Errorf("command not found: %s\nRun meegle inspect to see all available commands", name)
+func inspectSingle(commands []meegle.InspectCommand, name string) error {
+	resource, method, dotted := strings.Cut(name, ".")
+	if !dotted {
+		resource, method, _ = strings.Cut(name, " ")
 	}
 
-	for _, c := range mappedCommands {
+	for _, c := range commands {
 		if c.Resource == resource && c.Method == method {
 			return printCommandDetail(c)
 		}
@@ -117,7 +127,7 @@ func formatParamTypeLabel(p types.ToolParameter) string {
 }
 
 // printCommandDetail displays detailed parameter information for a single command.
-func printCommandDetail(cmd types.MappedCommand) error {
+func printCommandDetail(cmd meegle.InspectCommand) error {
 	type paramInfo struct {
 		flag     string
 		typeStr  string
@@ -155,6 +165,24 @@ func printCommandDetail(cmd types.MappedCommand) error {
 	// Print header
 	fmt.Printf("\n  meegle %s %s\n", cmd.Resource, cmd.Method)
 	fmt.Printf("  %s\n\n", cmd.Description)
+
+	if len(cmd.Args) > 0 {
+		fmt.Println("  Positional arguments:")
+		for _, arg := range cmd.Args {
+			label := "<" + arg.Name + ">"
+			if !arg.Required {
+				label = "[" + arg.Name + "]"
+			}
+			if arg.Variadic {
+				label += "..."
+			}
+			fmt.Printf("    %s\n", label)
+			if arg.Description != "" {
+				fmt.Printf("      %s\n", arg.Description)
+			}
+		}
+		fmt.Println()
+	}
 
 	// Split required / optional
 	var required, optional []paramInfo

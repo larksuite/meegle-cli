@@ -194,27 +194,32 @@ func TestRootCustomizerVersionFlagAlias(t *testing.T) {
 	}
 }
 
-func TestRootCustomizer_PreservesLegacyStaticCommandSurface(t *testing.T) {
-	root := &cobra.Command{Use: "meegle"}
+func TestCLIApp_PreservesLegacyStaticCommandSurface(t *testing.T) {
+	setupTestDir(t)
+	originalArgs := os.Args
+	t.Cleanup(func() { os.Args = originalArgs })
+	os.Args = []string{"meegle", "--help"}
 	static := &StaticCommands{
-		Auth:       &cobra.Command{Use: "auth"},
-		Config:     &cobra.Command{Use: "config"},
-		Inspect:    &cobra.Command{Use: "inspect"},
+		Auth:   &cobra.Command{Use: "auth"},
+		Config: &cobra.Command{Use: "config"},
+		Inspect: func(func(context.Context) ([]InspectCommand, error)) *cobra.Command {
+			return &cobra.Command{Use: "inspect"}
+		},
 		Completion: &cobra.Command{Use: "completion"},
 		URL:        &cobra.Command{Use: "url"},
 	}
 
-	rootCustomizer(static, nil, nil, platformruntime.Diagnostics{}, ResolvedIdentity{})(root, cliapp.RootCommandMetadata{
-		AppName: "meegle",
-		Version: "1.2.3",
-	})
+	app, err := NewCLIApp("1.2.3", static)
+	if err != nil {
+		t.Fatalf("NewCLIApp() error = %v", err)
+	}
 
 	var got []string
-	for _, command := range root.Commands() {
+	for _, command := range app.RootCommand().Commands() {
 		got = append(got, command.Name())
 	}
 	sort.Strings(got)
-	want := []string{"auth", "completion", "config", "extension", "inspect", "url"}
+	want := []string{"ai-handoff", "auth", "completion", "config", "extension", "inspect", "preference", "url", "version"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("root commands = %v, want legacy commands plus documented extension command %v", got, want)
 	}

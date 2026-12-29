@@ -359,7 +359,7 @@ Offline, no-network utility for parsing Meegle / Feishu Project URLs into struct
 | Command | Description |
 |---------|-------------|
 | `version` | Print the CLI version (`meegle --version` is an alias) |
-| `inspect [command]` | Inspect command parameters |
+| `inspect [command]` | List available business commands or inspect their parameters |
 | `completion bash\|zsh\|fish` | Generate shell completion script |
 | `completion install` | Auto-install shell completion |
 
@@ -896,15 +896,18 @@ meegle workitem create --project-key PROJ --work-item-type story \
 
 ### Command Introspection
 
-Use `inspect` to view full parameter information for any command:
+Use `inspect` to browse the business commands available to the selected profile and view their flags and positional arguments.
 
 ```bash
-# List all commands
+# List available business commands
 meegle inspect
 
 # View parameters for a specific command
 meegle inspect workitem.create
+meegle inspect attachment +upload
 ```
+
+Run `meegle inspect --help` for usage of the inspection command. This help is available offline.
 
 ### Programmatic Command Strings
 

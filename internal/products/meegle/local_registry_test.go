@@ -65,7 +65,7 @@ func TestMeegleLocalSetupRegistersHandoffOutsideMCPDiscovery(t *testing.T) {
 }
 
 func TestLocalMappedCommandsDerivesNestedCommandsAndParameters(t *testing.T) {
-	commands := localMappedCommands()
+	commands := LocalMappedCommands()
 	byPath := make(map[string]int, len(commands))
 	for index, command := range commands {
 		byPath[command.Resource+" "+command.Method] = index
